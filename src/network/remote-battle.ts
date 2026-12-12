@@ -282,9 +282,11 @@ export class RemoteBattle implements WeaponInputPort {
       (latest.phase === 'PLAYER_CONTROL' || latest.phase === 'RETREAT');
     const recent = now - this.network.latestSnapshotAt <= recentSnapshotMs;
     const blast = !!latest.movementPrediction?.fighter.blastTime;
+    const waterUntil = this.network.waterConfirmationUntil;
+    const awaitingWater = waterUntil > now && (this.holdingWater || previous.epoch !== undefined);
     const reason = this.network.predictionInterruption;
     const transitionAllowed = !reason || reason === 'Hidden' || reason === 'Fall' || temporaryInterruptions.has(reason);
-    const canCarry = canPredict && sameContext && transitionAllowed && !blast && fighter.view.visible &&
+    const canCarry = canPredict && sameContext && transitionAllowed && (!blast || awaitingWater) && fighter.view.visible &&
       Number.isFinite(server.x) && Number.isFinite(server.y);
     let prediction = canPredict ? this.network.predictedPose : undefined;
 
@@ -293,7 +295,7 @@ export class RemoteBattle implements WeaponInputPort {
       this.holdingWater = false;
     }
     if (prediction) {
-      if (canCarry && recent && !this.holdingWater && now - previous.at <= visualHoldMs &&
+      if (canCarry && recent && !blast && !this.holdingWater && now - previous.at <= visualHoldMs &&
           previous.epoch !== prediction.epoch && this.network.terrainMatches &&
           (reason === 'Hidden' || (reason && temporaryInterruptions.has(reason)))) {
         this.network.bridgePrediction(now, fighter.view.x, fighter.view.y);
@@ -305,8 +307,7 @@ export class RemoteBattle implements WeaponInputPort {
       fighter.renderPrediction(prediction, server.canAim, delta);
     } else {
       if (canCarry && previous.epoch !== undefined) {
-        const waterUntil = this.network.waterConfirmationUntil;
-        this.holdingWater = waterUntil > now;
+        this.holdingWater = awaitingWater;
         if (this.holdingWater) this.holdUntil = waterUntil;
         else if (recent && reason && temporaryInterruptions.has(reason)) this.holdUntil = now + visualHoldMs;
       }

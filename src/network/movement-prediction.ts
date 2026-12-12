@@ -168,10 +168,16 @@ export class MovementPrediction {
   get waterConfirmationUntil() { return this.waterUntil; }
 
   canHoldVisualPosition(x: number, y: number) {
-    // Conservatively enclose the capsule using the current chunk geometry.
-    // These queries are usable even before Rapier refreshes its broad phase.
-    const radius = characterConfig.radius + characterConfig.halfSegment - characterConfig.collisionOffset / 2;
-    return !this.terrainError && !this.colliders.overlapsSolid(x, y, radius);
+    if (this.terrainError) return false;
+    if (this.queriesDirty) {
+      // The chunk boundaries are current before Rapier refreshes its broad phase.
+      const radius = characterConfig.radius + characterConfig.halfSegment - characterConfig.collisionOffset / 2;
+      return !this.colliders.overlapsSolid(x, y, radius);
+    }
+    if (this.colliders.overlapsSolid(x, y, 0)) return false;
+    this.visualOrigin.x = x / unitsPerMeter;
+    this.visualOrigin.y = y / unitsPerMeter;
+    return !this.world.intersectionWithShape(this.visualOrigin, 0, this.visualCapsule, this.visualQueryFlags);
   }
 
   bridgeRenderPosition(now: number, x: number, y: number) {
