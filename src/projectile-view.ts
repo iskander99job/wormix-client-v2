@@ -7,12 +7,13 @@ const trailInterval = 0.038;
 
 export class ProjectileView {
   private readonly nodes = new Map<string, { node: Container; trailIn: number }>();
+  private readonly visible = new Set<string>();
   followTarget?: Container;
 
   constructor(private readonly layer: Container, private readonly art: WeaponArt, private readonly emit: EmitCue) {}
 
   render(poses: Iterable<ProjectilePose>, delta: number) {
-    const visible = new Set<string>();
+    const visible = this.visible;
     this.followTarget = undefined;
     for (const pose of poses) {
       let entry = this.nodes.get(pose.id);
@@ -47,7 +48,15 @@ export class ProjectileView {
       node.destroy({ children: true });
       this.nodes.delete(id);
     }
+    visible.clear();
   }
 
-  dispose() { this.render([], 0); }
+  clear() {
+    if (!this.nodes.size) return;
+    for (const { node } of this.nodes.values()) node.destroy({ children: true });
+    this.nodes.clear();
+    this.followTarget = undefined;
+  }
+
+  dispose() { this.clear(); }
 }

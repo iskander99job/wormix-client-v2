@@ -1,7 +1,7 @@
 import { Container, Graphics, GraphicsContext } from 'pixi.js';
 import type { PresentationCue } from './presentation-cue';
 
-type Kind = 'flash' | 'wave' | 'muzzle' | 'smoke' | 'debris' | 'dust';
+type Kind = 'flash' | 'wave' | 'muzzle' | 'smoke' | 'debris';
 
 interface Particle {
   kind: Kind;
@@ -17,20 +17,19 @@ interface Particle {
   opacity: number;
 }
 
-const budgets: Record<Kind, number> = { flash: 8, wave: 8, muzzle: 8, smoke: 82, debris: 40, dust: 32 };
+const budgets: Record<Kind, number> = { flash: 8, wave: 8, muzzle: 8, smoke: 82, debris: 40 };
 const random = (min: number, max: number) => min + Math.random() * (max - min);
 
 export class EffectsManager {
   private readonly layer = new Container({ label: 'effects', eventMode: 'none' });
   private readonly active: Particle[] = [];
-  private readonly free: Record<Kind, Particle[]> = { flash: [], wave: [], muzzle: [], smoke: [], debris: [], dust: [] };
+  private readonly free: Record<Kind, Particle[]> = { flash: [], wave: [], muzzle: [], smoke: [], debris: [] };
   private readonly contexts: Record<Kind, GraphicsContext> = {
     flash: new GraphicsContext().poly([0,-1,.24,-.38,.73,-.78,.62,-.18,1,0,.56,.19,.76,.68,.26,.52,0,1,-.23,.54,-.74,.68,-.56,.19,-1,0,-.58,-.21,-.73,-.73,-.25,-.42], true).fill(0xffffff),
     wave: new GraphicsContext().circle(0, 0, 1).stroke({ color: 0xffffff, width: 0.07 }),
     muzzle: new GraphicsContext().poly([-.34,0,.1,-.54,.38,-.22,1,0,.4,.21,.07,.48], true).fill(0xffffff),
     smoke: new GraphicsContext().circle(0,0,.77).circle(-.48,.04,.45).circle(.49,.12,.46).circle(.08,-.42,.49).fill(0xffffff),
     debris: new GraphicsContext().poly([-.67,-.39,.32,-.58,.79,-.1,.27,.59,-.53,.39], true).fill(0xffffff),
-    dust: new GraphicsContext().ellipse(0,0,1,.59).fill(0xffffff),
   };
   private enabled = true;
   private shakeEnabled = true;
@@ -98,15 +97,6 @@ export class EffectsManager {
         this.spawn('smoke', cue.x, cue.y, 0xccb3a3, random(2, 3.8), random(0.31, 0.5),
           { vx: random(-6, 6), vy: -13, expansion: 4.8, opacity: 0.56 });
         break;
-      case 'footstep':
-      case 'land': {
-        const count = cue.type === 'land' ? 6 : 2;
-        for (let i = 0; i < count; i++) {
-          this.spawn('dust', cue.x + random(-4, 4), cue.y, 0xcbb2a0, random(1.7, 3.2), random(0.19, 0.35),
-            { vx: random(-29, 29), vy: random(-15, -4), expansion: 2.2, opacity: 0.48 });
-        }
-        break;
-      }
     }
   }
 
@@ -136,6 +126,7 @@ export class EffectsManager {
   }
 
   frame(delta: number) {
+    if (!this.active.length && this.shakeAge <= 0) return;
     const dt = Math.min(delta, 0.06);
     for (let i = this.active.length - 1; i >= 0; i--) {
       const entry = this.active[i];

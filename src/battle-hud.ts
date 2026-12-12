@@ -1,12 +1,12 @@
 import { rewardText, type DuelReward } from './network/duel-config';
 import { weapons } from './weapon-config';
 import { keepDialogFocus } from './ui/dialogs/focus';
-import type { Container } from 'pixi.js';
+import { Point, type Container } from 'pixi.js';
 import type { Player, Fighter } from './battle/player-manager';
 import type { BattleResult } from './battle/battle-manager';
 import type { TurnPhase } from './battle/turn-manager';
 
-interface HudState {
+export interface HudState {
   rewards?: readonly DuelReward[];
   playerId?: string;
   phase: TurnPhase;
@@ -30,9 +30,8 @@ const phaseLabels = {
 
 interface FighterLabel {
   root: HTMLElement;
-  hp: HTMLProgressElement;
   number: HTMLElement;
-  transform?: string;
+  lastHp?: number;
 }
 
 export class BattleHud {
@@ -41,6 +40,7 @@ export class BattleHud {
   private readonly windIndicator = document.querySelector<HTMLElement>('#turn-wind')!;
   private readonly windArrows = this.windIndicator.querySelectorAll('.wind-arrow');
   private lastWind?: number;
+  private lastSeconds?: number;
   private readonly timer = document.querySelector<HTMLElement>('#turn-timer')!;
   private readonly inventoryButton = document.querySelector<HTMLButtonElement>('#inventory-open')!;
   private readonly inventoryOverlay = document.querySelector<HTMLElement>('#battle-inventory')!;
@@ -55,8 +55,9 @@ export class BattleHud {
   private readonly resultText = document.querySelector<HTMLElement>('#battle-result-text')!;
   private readonly overhead = document.querySelector<HTMLElement>('#battle-overhead')!;
   private readonly scoreboard = document.querySelector<HTMLElement>('#battle-players')!;
-  private readonly labels: Omit<FighterLabel, 'hp'>[] = [];
-  private readonly scores: FighterLabel[] = [];
+  private readonly labels: (FighterLabel & { x?: number; y?: number })[] = [];
+  private readonly scores: (FighterLabel & { hp: HTMLProgressElement })[] = [];
+  private readonly anchor = new Point();
   private readonly notices = new Set<{ element: HTMLElement; x: number; y: number; start: number }>();
 
   constructor(private readonly world: Container, private readonly players: readonly Player[],
@@ -181,7 +182,8 @@ export class BattleHud {
 
   render(now: number, shake: { x: number; y: number }, state: HudState,
     hpAt: (slot: number) => number, viewAt: (slot: number) => Container | undefined) {
-    this.surrenderButton.hidden = state.phase === 'BATTLE_START' || !!state.result || !!state.disconnected;
+    const hideSurrender = state.phase === 'BATTLE_START' || !!state.result || !!state.disconnected;
+    if (this.surrenderButton.hidden !== hideSurrender) this.surrenderButton.hidden = hideSurrender;
     const { players, fighters } = this;
     const localId = this.localPlayerId ?? players[0]?.id;
     const canOpenInventory = localId !== undefined && state.playerId === localId &&
@@ -193,9 +195,9 @@ export class BattleHud {
     if (this.status.textContent !== status) this.status.textContent = status;
 
     const seconds = Math.max(0, Math.ceil(state.remaining - 1e-9));
-    const timer = String(seconds);
-    if (this.timer.textContent !== timer) {
-      this.timer.textContent = timer;
+    if (this.lastSeconds !== seconds) {
+      this.lastSeconds = seconds;
+      this.timer.textContent = String(seconds);
       this.timer.classList.toggle('urgent', seconds <= 5);
     }
 
@@ -216,20 +218,27 @@ export class BattleHud {
       const hp = hpAt(slot);
       const elements = this.labels[slot];
       const score = this.scores[slot];
-      const scoreText = `${hp} / ${this.maxHp}`;
       const isActive = fighter.ownerId === state.playerId && !state.result && !state.disconnected;
-      if (score.hp.value !== hp) score.hp.value = hp;
-      if (score.number.textContent !== scoreText) score.number.textContent = scoreText;
+      if (score.lastHp !== hp) {
+        score.lastHp = hp;
+        if (score.hp.value !== hp) score.hp.value = hp;
+        score.number.textContent = `${hp} / ${this.maxHp}`;
+      }
       const actor = viewAt(slot);
       const hidden = isActive || !actor?.visible || hp <= 0;
       if (elements.root.hidden !== hidden) elements.root.hidden = hidden;
       if (hidden || !actor) return;
-      if (elements.number.textContent !== String(hp)) elements.number.textContent = String(hp);
-      const anchor = this.world.localTransform.apply(actor.position);
-      const transform = `translate(${anchor.x + shake.x}px, ${anchor.y + shake.y - 17 * this.world.scale.y - 8}px) translate(-50%, -100%)`;
-      if (elements.transform !== transform) {
-        elements.transform = transform;
-        elements.root.style.transform = transform;
+      if (elements.lastHp !== hp) {
+        elements.lastHp = hp;
+        elements.number.textContent = String(hp);
+      }
+      const anchor = this.world.localTransform.apply(actor.position, this.anchor);
+      const x = anchor.x + shake.x;
+      const y = anchor.y + shake.y - 17 * this.world.scale.y - 8;
+      if (elements.x !== x || elements.y !== y) {
+        elements.x = x;
+        elements.y = y;
+        elements.root.style.transform = `translate(${x}px, ${y}px) translate(-50%, -100%)`;
       }
     });
 
@@ -240,7 +249,7 @@ export class BattleHud {
         this.notices.delete(notice);
         continue;
       }
-      const anchor = this.world.localTransform.apply({ x: notice.x, y: notice.y });
+      const anchor = this.world.localTransform.apply(notice, this.anchor);
       notice.element.style.transform = `translate(${anchor.x + shake.x}px, ${anchor.y + shake.y - 26 - 27 * progress}px) translate(-50%, -100%)`;
       notice.element.style.opacity = String(1 - progress);
     }

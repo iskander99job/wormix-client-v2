@@ -5,6 +5,7 @@ import {
 } from './protocol';
 import type { BattleSnapshot, Control, InputCommand, MatchInfo, SequencedMove, TerrainUpdate } from './protocol';
 import type { TerrainState } from '../terrain-state';
+import type { PresentationCue } from '../presentation-cue';
 import { loadRapier } from '../client-rapier';
 import { maps } from '../maps';
 import { MovementPrediction } from './movement-prediction';
@@ -26,6 +27,7 @@ const maxPredictionSnapshotAgeMs = snapshotIntervalMs * 7;
 const timingWindow = 5;
 const maxTimingAdjustmentMs = 4;
 const maxRoundTripSampleMs = 2000;
+const emptyCues: readonly PresentationCue[] = [];
 
 class RecentTiming {
   private readonly samples: number[] = [];
@@ -75,6 +77,9 @@ export class BattleClient {
   private predictionAfter = -Infinity;
   private revision = 0;
   private hash = '';
+  private terrainText?: string;
+  private pauseSeconds = -1;
+  private pauseCountdown = '';
   private lastRequest = -Infinity;
   private readonly events = new EventTarget();
   private closed = false;
@@ -139,7 +144,11 @@ export class BattleClient {
     const received = this.received.at(-1);
     const deadline = received && received.at + (received.state.pauseMs ?? 0);
     const seconds = Math.ceil(Math.max(0, (deadline ?? performance.now()) - performance.now()) / 1000);
-    return `Ожидание соперника · ${seconds} с`;
+    if (seconds !== this.pauseSeconds) {
+      this.pauseSeconds = seconds;
+      this.pauseCountdown = `Ожидание соперника · ${seconds} с`;
+    }
+    return this.pauseCountdown;
   }
   get terrainMatches() {
     const state = this.latest;
@@ -173,7 +182,7 @@ export class BattleClient {
     this.resetPrediction();
   }
 
-  get terrainIndicator() { return `Terrain r${this.revision} · ${this.hash}`; }
+  get terrainIndicator() { return this.terrainText ??= `Terrain r${this.revision} · ${this.hash}`; }
 
   get predictedMovement() { return this.prediction?.state; }
   get predictedPose() { return this.prediction?.renderPose; }
@@ -324,6 +333,7 @@ export class BattleClient {
     if (this.closed) throw this.closeError ?? connectionError();
     this.terrain = terrain;
     this.hash = terrainHash(terrain);
+    this.terrainText = undefined;
     await new Promise<void>((resolve, reject) => {
       const clear = () => {
         this.events.removeEventListener('change', changed);
@@ -353,6 +363,7 @@ export class BattleClient {
     }
     try {
       this.hash = applyTerrainUpdate(this.terrain, update);
+      this.terrainText = undefined;
       if (this.hash === update.hash) {
         this.revision = update.revision;
         this.terrainGap = false;
@@ -429,7 +440,16 @@ export class BattleClient {
     return { from: latest.state, to: latest.state, alpha: 1 };
   }
 
-  drainCues() { return this.received.flatMap(({ state }) => state.cues.splice(0)); }
+  drainCues(): readonly PresentationCue[] {
+    let cues: PresentationCue[] | undefined;
+    for (const { state } of this.received) {
+      if (!state.cues.length) continue;
+      cues ??= [];
+      for (const cue of state.cues) cues.push(cue);
+      state.cues.length = 0;
+    }
+    return cues ?? emptyCues;
+  }
 
   dispose(preserve = false) {
     this.predictionDiagnostics?.dispose();

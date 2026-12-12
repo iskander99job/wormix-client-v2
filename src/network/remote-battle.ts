@@ -1,5 +1,5 @@
 import { Container } from 'pixi.js';
-import { BattleHud } from '../battle-hud';
+import { BattleHud, type HudState } from '../battle-hud';
 import { CharacterAnimator } from '../character-animator';
 import { loadCharacterArt } from '../character-renderer';
 import type { CharacterArt } from '../character-renderer';
@@ -78,7 +78,10 @@ export class RemoteBattle implements WeaponInputPort {
   private readonly projectileView: ProjectileView;
   private readonly weaponView: WeaponView;
   private readonly hud: BattleHud;
+  private readonly hudState: HudState = { phase: 'BATTLE_START', remaining: 0, wind: 0 };
   private readonly notice = new OnlineNotice();
+  private noticeStatus?: string;
+  private noticeMessage?: string;
   private readonly indicator = document.querySelector<HTMLOutputElement>('#terrain-sync')!;
   private readonly hpAt = (slot: number) => this.network.latest?.fighters[slot].hp ?? this.network.info.maxHp;
   private readonly viewAt = (slot: number) => this.fighters[slot]?.view;
@@ -240,10 +243,16 @@ export class RemoteBattle implements WeaponInputPort {
 
   bindInput(clearMovement: () => void, cancelWeapon: () => void) {
     this.clearMovement = clearMovement;
+    const updateTerrainIndicator = () => {
+      const text = this.network.terrainIndicator;
+      if (this.indicator.textContent !== text) this.indicator.textContent = text;
+    };
+    updateTerrainIndicator();
     let turn = this.network.latest?.turn;
     let paused = this.network.paused;
     let canMove = this.canMove;
     this.unsubscribe = this.network.onChange(() => {
+      updateTerrainIndicator();
       const nextCanMove = this.canMove;
       if (turn !== this.network.latest?.turn || paused !== this.network.paused) {
         turn = this.network.latest?.turn;
@@ -406,17 +415,23 @@ export class RemoteBattle implements WeaponInputPort {
       ? mix(from.power, to.power, alpha) : shown.power;
     this.weaponView.render(equipped, angle, this.network.paused ? 0 : power);
 
-    const end = new Map(to.projectiles.map((pose) => [pose.id, pose]));
-    this.projectileView.render(shown.projectiles.map((pose) => {
-      const next = end.get(pose.id);
-      if (!next || alpha === 1) return pose;
-      const difference = next.angle - pose.angle;
-      return { ...pose, x: mix(pose.x, next.x, alpha), y: mix(pose.y, next.y, alpha),
-        angle: pose.angle + Math.atan2(Math.sin(difference), Math.cos(difference)) * alpha };
-    }), this.network.paused ? 0 : delta);
-
-    const text = this.network.terrainIndicator;
-    if (this.indicator.textContent !== text) this.indicator.textContent = text;
+    if (!shown.projectiles.length) {
+      this.projectileView.clear();
+    } else {
+      const projectileDelta = this.network.paused ? 0 : delta;
+      if (alpha === 1 || !to.projectiles.length) {
+        this.projectileView.render(shown.projectiles, projectileDelta);
+      } else {
+        const end = new Map(to.projectiles.map((pose) => [pose.id, pose]));
+        this.projectileView.render(shown.projectiles.map((pose) => {
+          const next = end.get(pose.id);
+          if (!next) return pose;
+          const difference = next.angle - pose.angle;
+          return { ...pose, x: mix(pose.x, next.x, alpha), y: mix(pose.y, next.y, alpha),
+            angle: pose.angle + Math.atan2(Math.sin(difference), Math.cos(difference)) * alpha };
+        }), projectileDelta);
+      }
+    }
     if (latest.result && !this.resultAnnounced && 'winnerId' in latest.result) {
       this.resultAnnounced = true;
       this.emit({ type: latest.result.winnerId === this.network.info.players[this.network.info.slot].id ? 'victory' : 'defeat' });
@@ -433,12 +448,23 @@ export class RemoteBattle implements WeaponInputPort {
       if (hp < this.lastHp[slot]) this.hud.damage(this.lastHp[slot] - hp, view.x, view.y);
       this.lastHp[slot] = hp;
     });
-    const pauseMessage = this.network.paused ? `Соперник отключился. ${this.network.pauseStatus ?? 'Ждём переподключения'}` : undefined;
-    this.notice.update(pauseMessage, this.finished, now);
-    const playerId = this.network.info.players[state.activeSlot]?.id;
-    this.hud.render(now, shake, { ...state, playerId,
-      pauseStatus: this.network.pauseStatus, disconnected: !state.result && this.network.disconnected },
-      this.hpAt, this.viewAt);
+    const pauseStatus = this.network.pauseStatus;
+    const noticeStatus = this.network.paused ? pauseStatus ?? 'Ждём переподключения' : undefined;
+    if (noticeStatus !== this.noticeStatus) {
+      this.noticeStatus = noticeStatus;
+      this.noticeMessage = noticeStatus === undefined ? undefined : `Соперник отключился. ${noticeStatus}`;
+    }
+    this.notice.update(this.noticeMessage, this.finished, now);
+    const hud = this.hudState;
+    hud.playerId = this.network.info.players[state.activeSlot]?.id;
+    hud.phase = state.phase;
+    hud.remaining = state.remaining;
+    hud.wind = state.wind;
+    hud.result = state.result;
+    hud.rewards = state.rewards;
+    hud.pauseStatus = pauseStatus;
+    hud.disconnected = !state.result && this.network.disconnected;
+    this.hud.render(now, shake, hud, this.hpAt, this.viewAt);
   }
 
   dispose(preserve = false) {

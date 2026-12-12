@@ -28,7 +28,7 @@ export class OnlineNotice {
   }
 
   private hide() {
-    this.root.hidden = true;
+    if (!this.root.hidden) this.root.hidden = true;
     this.expiresAt = Infinity;
   }
 
