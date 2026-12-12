@@ -46,14 +46,13 @@
 
 .game-popup-body p { margin: 0; overflow-wrap: anywhere; }
 .game-popup-body svg { display: block; width: clamp(42px, 22cqh, 110px); height: auto; }
-.game-popup-actions, .search-versus {
+.game-popup-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: center;
   gap: 10px;
 }
-.search-versus svg { width: clamp(38px, 19cqh, 92px); }
 
 .game-popup button,
 #main-menu .game-popup button {
@@ -69,8 +68,6 @@
 
 .game-popup button.popup-cancel,
 #main-menu .game-popup button.popup-cancel { background: #e8ebf3; color: #46516b; }
-#main-menu #lan-invite-share:not([hidden]) { display: grid; width: 100%; gap: 6px; }
-#lan-invite-link { box-sizing: border-box; width: 100%; padding: 6px; font: inherit; }
 #battle-result-text { white-space: pre-line; }
 
 .game-popup-spinner {

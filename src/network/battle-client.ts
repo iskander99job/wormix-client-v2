@@ -1,8 +1,7 @@
-import { Client, ErrorCode, MatchMakeError } from '@colyseus/sdk';
+import { Client } from '@colyseus/sdk';
 import type { Room } from '@colyseus/sdk';
 import {
-  duelRoom, InviteError, inviteExpiredCloseCode, inviteRoomIdPattern, lanPort, lanResumeKey, privateDuelRoom,
-  movementPredictionVersion, reconnectSeconds, snapshotIntervalMs,
+  inviteExpiredCloseCode, movementPredictionVersion, snapshotIntervalMs,
 } from './protocol';
 import type { BattleSnapshot, Control, InputCommand, MatchInfo, SequencedMove, TerrainUpdate } from './protocol';
 import type { TerrainState } from '../terrain-state';
@@ -14,22 +13,9 @@ import type { PendingMove } from './input-history';
 import type { PredictionDiagnostics } from './prediction-diagnostics';
 import { applyTerrainUpdate, terrainHash } from './terrain-sync';
 
-function savedToken() {
-  try { return sessionStorage.getItem(lanResumeKey); } catch { return null; }
-}
-
-function storeToken(token?: string) {
-  try {
-    if (token) sessionStorage.setItem(lanResumeKey, token);
-    else sessionStorage.removeItem(lanResumeKey);
-  } catch { /* Reconnection remains available in the current page. */ }
-}
-
-export type LanMatch = { type: 'random' | 'resume' | 'create' } | { type: 'invite'; roomId: string };
-
 function connectionError(code?: number) {
   return code === inviteExpiredCloseCode
-    ? new InviteError('Срок действия приглашения истёк.')
+    ? Error('Срок действия приглашения истёк.')
     : Error('Соединение прервано.');
 }
 
@@ -74,7 +60,7 @@ function newerSnapshot(state: BattleSnapshot, previous: BattleSnapshot | undefin
 
 interface ReceivedSnapshot { state: BattleSnapshot; at: number; acknowledgedMove?: PendingMove }
 
-export class LanClient {
+export class BattleClient {
   readonly inputHistory = new InputHistory();
   predictionDiagnostics?: PredictionDiagnostics;
   private readonly received: ReceivedSnapshot[] = [];
@@ -94,17 +80,9 @@ export class LanClient {
   private closed = false;
   private closeError?: Error;
   private renderedTick = 0;
-  private restoring: boolean;
-  private receivedRestoreSnapshot = false;
-  private localDeadline?: number;
-  private storedToken?: string;
   private readonly unsubscribers: (() => void)[];
 
-  constructor(private readonly room: Room, readonly info: MatchInfo, resumed: boolean, readonly creatorDuel = false) {
-    this.restoring = resumed;
-    if (resumed) this.storedToken = room.reconnectionToken;
-    Object.assign(room.reconnection, { enabled: resumed, minUptime: 0, minDelay: 1000, maxDelay: 1000,
-      maxRetries: reconnectSeconds + 8, maxEnqueuedMessages: 0 });
+  constructor(private readonly room: Room, readonly info: MatchInfo) {
     this.unsubscribers = [
       room.onMessage('snapshot', (state: BattleSnapshot) => {
         const slot = this.info.slot;
@@ -121,59 +99,47 @@ export class LanClient {
         const move = acknowledgedMove ?? (sameAck ? this.received.at(-1)?.acknowledgedMove : undefined);
         this.observePredictionTime(state, previous, at, acknowledgedMove);
         this.inputHistory.observe(state, slot);
-        if (this.restoring) {
-          this.received.length = 0;
-          this.receivedRestoreSnapshot = true;
-        }
         this.received.push({ state, at, acknowledgedMove: move });
         if (this.received.length > 8) this.received.shift();
-        this.room.reconnection.enabled = !this.creatorDuel && !state.result;
-        this.saveToken(state.result ? undefined : this.room.reconnectionToken);
         this.checkTerrain();
         this.finishSync();
       }),
       room.onMessage('terrain', (update: TerrainUpdate) => this.updateTerrain(update)),
     ];
-    if (creatorDuel) {
-      this.unsubscribers.push(room.onMessage('duel-busy', (state: { current: string | null; opponent: boolean }) => {
-        this.currentBattle = state.current ?? undefined;
-        this.opponentBusy = state.opponent;
-      }));
-      const presence = () => {
-        if (!this.closed && this.latest && !this.latest.result && room.connection.isOpen) room.send('presence', !document.hidden);
-      };
-      const timer = window.setInterval(() => { if (!document.hidden) presence(); }, 2000);
-      document.addEventListener('visibilitychange', presence);
-      this.unsubscribers.push(() => {
-        clearInterval(timer);
-        document.removeEventListener('visibilitychange', presence);
-      });
-    }
+    this.unsubscribers.push(room.onMessage('duel-busy', (state: { current: string | null; opponent: boolean }) => {
+      this.currentBattle = state.current ?? undefined;
+      this.opponentBusy = state.opponent;
+    }));
+    const presence = () => {
+      if (!this.closed && this.latest && !this.latest.result && room.connection.isOpen) room.send('presence', !document.hidden);
+    };
+    const timer = window.setInterval(() => { if (!document.hidden) presence(); }, 2000);
+    document.addEventListener('visibilitychange', presence);
+    this.unsubscribers.push(() => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', presence);
+    });
     room.onLeave(this.disconnect);
     room.onDrop(this.onDrop);
-    room.onReconnect(this.onReconnect);
   }
 
   currentBattle?: string;
   private opponentBusy = false;
 
-  get roomId() { return this.room.roomId; }
   get latest() { return this.received.at(-1)?.state; }
   get disconnected() { return this.closed; }
-  get reconnecting() { return this.restoring; }
-  get paused() { return this.restoring || this.latest?.pauseMs !== undefined; }
+  get paused() { return this.latest?.pauseMs !== undefined; }
   get pauseStatus() {
-    if (this.creatorDuel && this.latest?.phase === 'BATTLE_START') {
+    if (this.latest?.phase === 'BATTLE_START') {
       if (this.currentBattle) return 'У вас уже идёт бой. Вернитесь в меню';
       return this.opponentBusy ? 'Соперник сейчас в другом бою' : 'Ждём соперника';
     }
-    if (this.creatorDuel && !this.paused && this.latest && this.latest.activeSlot !== this.info.slot && !this.latest.result) return 'Ход соперника';
+    if (!this.paused && this.latest && this.latest.activeSlot !== this.info.slot && !this.latest.result) return 'Ход соперника';
     if (this.closed || this.latest?.result || !this.paused) return;
     const received = this.received.at(-1);
-    const deadline = this.restoring ? this.localDeadline :
-      received && received.at + (received.state.pauseMs ?? 0);
+    const deadline = received && received.at + (received.state.pauseMs ?? 0);
     const seconds = Math.ceil(Math.max(0, (deadline ?? performance.now()) - performance.now()) / 1000);
-    return `${this.restoring ? 'Переподключение' : 'Ожидание соперника'} · ${seconds} с`;
+    return `Ожидание соперника · ${seconds} с`;
   }
   get terrainMatches() {
     const state = this.latest;
@@ -322,22 +288,7 @@ export class LanClient {
     this.predictionRoundTrips.clear();
     this.resetPrediction('Connection');
     this.inputHistory.clear();
-    if (this.room.reconnection.enabled) {
-      this.restoring = true;
-      this.receivedRestoreSnapshot = false;
-      this.localDeadline ??= performance.now() + reconnectSeconds * 1000;
-    }
     this.events.dispatchEvent(new Event('change'));
-  };
-
-  private readonly onReconnect = () => {
-    this.inputHistory.beginConnection();
-    queueMicrotask(() => {
-      if (this.closed) return;
-      this.saveToken(this.room.reconnectionToken);
-      this.lastRequest = -Infinity;
-      if (this.terrain) this.room.send('ready');
-    });
   };
 
   onChange(listener: () => void) {
@@ -345,21 +296,7 @@ export class LanClient {
     return () => this.events.removeEventListener('change', listener);
   }
 
-  private saveToken(token?: string) {
-    if (this.creatorDuel || token === this.storedToken) return;
-    this.storedToken = token;
-    storeToken(token);
-  }
-
   private finishSync() {
-    const state = this.latest;
-    if (this.restoring && this.receivedRestoreSnapshot && state && this.terrainMatches && this.room.connection.isOpen) {
-      this.restoring = false;
-      this.localDeadline = undefined;
-      if (!state.result && state.pauseMs !== undefined) {
-        this.room.send('restored', { revision: this.revision, hash: this.hash });
-      }
-    }
     this.syncPrediction();
     this.events.dispatchEvent(new Event('change'));
   }
@@ -368,7 +305,6 @@ export class LanClient {
     this.resetPrediction('Connection');
     this.inputHistory.clear();
     this.closeError = connectionError(code);
-    this.saveToken();
     this.closed = true;
     this.events.dispatchEvent(new Event('change'));
   };
@@ -384,7 +320,7 @@ export class LanClient {
         signal.removeEventListener('abort', aborted);
       };
       const changed = () => {
-        if (!this.closed && (!this.terrainMatches || this.restoring)) return;
+        if (!this.closed && !this.terrainMatches) return;
         clear();
         if (this.closed) reject(this.closeError ?? connectionError());
         else resolve();
@@ -392,7 +328,7 @@ export class LanClient {
       const aborted = () => { clear(); reject(signal.reason); };
       signal.addEventListener('abort', aborted, { once: true });
       this.events.addEventListener('change', changed);
-      if (this.room.connection.isOpen && !this.room.reconnection.isReconnecting) this.room.send('ready');
+      if (this.room.connection.isOpen) this.room.send('ready');
     });
   }
 
@@ -494,78 +430,35 @@ export class LanClient {
     this.closed = true;
     this.room.onLeave.remove(this.disconnect);
     this.room.onDrop.remove(this.onDrop);
-    this.room.onReconnect.remove(this.onReconnect);
     for (const unsubscribe of this.unsubscribers) unsubscribe();
     if (preserve && this.latest && !this.latest.result) {
-      // Page teardown closes the socket without forfeiting the reserved seat.
+      // Page teardown closes the socket so the server can mark the participant away.
       return;
     }
-    this.saveToken();
     void this.room.leave();
   }
 }
 
-export async function joinLan(signal: AbortSignal, match: LanMatch) {
-  if (match.type === 'invite' && !inviteRoomIdPattern.test(match.roomId)) {
-    throw new InviteError('Недействительная ссылка-приглашение.');
-  }
-  const endpoint = new URL(location.origin);
-  endpoint.port = String(lanPort);
-  const connectSignal = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
-  const client = new Client(endpoint.origin, {
-    fetchFn: (url, options) => fetch(url, { ...options, signal: connectSignal }),
-  });
-  const token = match.type === 'resume' ? savedToken() : null;
-  if (match.type === 'resume' && !token) throw Error('Нет сохранённого подключения.');
-  let room: Room;
-  try {
-    if (token) room = await client.reconnect(token);
-    else if (match.type === 'create') room = await client.create(privateDuelRoom);
-    else if (match.type === 'invite') room = await client.joinById(match.roomId);
-    else room = await client.joinOrCreate(duelRoom);
-  } catch (error) {
-    if (error instanceof MatchMakeError) {
-      const unavailable = error.code === ErrorCode.MATCHMAKE_INVALID_ROOM_ID ||
-        error.code === ErrorCode.MATCHMAKE_EXPIRED;
-      if (token && unavailable) storeToken();
-      if (match.type === 'invite') {
-        if (error.code === inviteExpiredCloseCode) throw connectionError(error.code);
-        // Colyseus returns the same code for a missing room and a locked room.
-        if (error.message.endsWith('is locked') || error.message.endsWith('is already full.')) {
-          throw new InviteError('Комната поединка уже заполнена.');
-        }
-        if (unavailable) throw new InviteError('Ссылка недействительна или срок приглашения истёк.');
-      }
-    }
-    throw error;
-  }
-  if (token) storeToken(room.reconnectionToken);
-  return connectRoom(room, connectSignal, !!token);
-}
-
 export async function connectCreatorDuel(endpoint: string, seat: Parameters<Client['consumeSeatReservation']>[0], signal: AbortSignal) {
   const room = await new Client(new URL(endpoint).origin).consumeSeatReservation(seat);
-  return connectRoom(room, signal, false, true);
-}
 
-async function connectRoom(room: Room, connectSignal: AbortSignal, resumed: boolean, creator = false) {
   room.reconnection.enabled = false;
   try {
-    connectSignal.throwIfAborted();
+    signal.throwIfAborted();
     const info = await new Promise<MatchInfo>((resolve, reject) => {
       const clear = () => {
         unsubscribe();
         room.onLeave.remove(left);
-        connectSignal.removeEventListener('abort', abort);
+        signal.removeEventListener('abort', abort);
       };
       const unsubscribe = room.onMessage('info', (data: MatchInfo) => { clear(); resolve(data); });
       const left = (code: number) => { clear(); reject(connectionError(code)); };
-      const abort = () => { clear(); reject(connectSignal.reason); };
-      connectSignal.addEventListener('abort', abort, { once: true });
+      const abort = () => { clear(); reject(signal.reason); };
+      signal.addEventListener('abort', abort, { once: true });
       room.onLeave(left);
       room.send('info');
     });
-    return new LanClient(room, info, resumed, creator);
+    return new BattleClient(room, info);
   } catch (error) {
     void room.leave();
     throw error;

@@ -16,7 +16,7 @@ import { bindWeaponInput } from './weapon-input';
 import type { OrientationManager } from './platform/orientation-manager';
 import { OrientationRoot } from './platform/orientation-root';
 import { bindViewportRange } from './viewport-range';
-import type { LanClient } from './network/lan-client';
+import type { BattleClient } from './network/battle-client';
 import { PredictionDiagnostics } from './network/prediction-diagnostics';
 import type { RemoteBattle } from './network/remote-battle';
 import './style.css';
@@ -29,12 +29,12 @@ export function startMission(orientation: OrientationManager, difficulty: BotDif
   return startBattle(orientation, returnToMenu, mapId, difficulty, undefined, restartMission);
 }
 
-export function startLanBattle(orientation: OrientationManager, network: LanClient, signal: AbortSignal, returnToMenu: () => void) {
+export function startOnlineBattle(orientation: OrientationManager, network: BattleClient, signal: AbortSignal, returnToMenu: () => void) {
   return startBattle(orientation, returnToMenu, network.info.mapId, undefined, { network, signal });
 }
 
 async function startBattle(orientation: OrientationManager, returnToMenu: () => void, mapId: MapId,
-  difficulty?: BotDifficulty, lan?: { network: LanClient; signal: AbortSignal }, restartMission?: (mapId: MapId) => void) {
+  difficulty?: BotDifficulty, online?: { network: BattleClient; signal: AbortSignal }, restartMission?: (mapId: MapId) => void) {
   const viewport = document.querySelector<HTMLElement>('#viewport')!;
   const orientationRoot = new OrientationRoot();
   const mode = document.querySelector<HTMLSelectElement>('#app-mode')!;
@@ -68,20 +68,20 @@ async function startBattle(orientation: OrientationManager, returnToMenu: () => 
     try { audio.receive(cue); } catch (error: unknown) { console.error(error); }
   };
   try {
-    lan?.signal.throwIfAborted();
+    online?.signal.throwIfAborted();
     terrain = await DestructibleTerrain.load(mapId, world, terrainLayer, mapWidth, mapHeight);
-    if (lan) {
+    if (online) {
       const { RemoteBattle } = await import('./network/remote-battle');
       if (PREDICTION_DEBUG_ENABLED) {
-        lan.network.predictionDiagnostics = new PredictionDiagnostics(document.querySelector<HTMLOutputElement>('#prediction-debug')!);
+        online.network.predictionDiagnostics = new PredictionDiagnostics(document.querySelector<HTMLOutputElement>('#prediction-debug')!);
       }
-      remote = await RemoteBattle.load(lan.network, world, terrain, emit, lan.signal);
+      remote = await RemoteBattle.load(online.network, world, terrain, emit, online.signal);
     } else {
       physics = await PhysicsWorld.load(world, terrain, mapConfig, emit);
     }
     map.bringWaterToFront();
   } catch (error) {
-    lan?.network.predictionDiagnostics?.dispose();
+    online?.network.predictionDiagnostics?.dispose();
     terrain?.dispose();
     effects.dispose();
     audio.dispose();
@@ -273,8 +273,8 @@ async function startBattle(orientation: OrientationManager, returnToMenu: () => 
   let battleFpsFrames = 0;
   let battleFpsSeconds = 0;
   let battleFpsLastFrame: number | undefined;
-  const unsubscribeFps = lan?.network.onChange(() => {
-    if (lan.network.paused) battleFpsLastFrame = undefined;
+  const unsubscribeFps = online?.network.onChange(() => {
+    if (online.network.paused) battleFpsLastFrame = undefined;
   });
   function resetBattleFps() {
     battleFpsFrames = 0;
@@ -292,8 +292,8 @@ async function startBattle(orientation: OrientationManager, returnToMenu: () => 
     lastFrame = now;
     weaponInput.update(Math.min(delta, 0.1));
     physics?.frame(now, characterInput.read);
-    lan?.network.advancePrediction(now);
-    if (lan?.network.predictionDiagnostics) lan.network.renderPredictionDiagnostics(now);
+    online?.network.advancePrediction(now);
+    if (online?.network.predictionDiagnostics) online.network.renderPredictionDiagnostics(now);
     const locked = movementLocked();
     if (locked !== wasMovementLocked) {
       if (locked && !remote) characterInput.clear();
@@ -314,7 +314,7 @@ async function startBattle(orientation: OrientationManager, returnToMenu: () => 
     const current = session();
     const battleActive = !!current && !current.finished;
     orientation.bridge.setBattleActive(battleActive);
-    if (battleActive && !lan?.network.paused && !document.hidden) {
+    if (battleActive && !online?.network.paused && !document.hidden) {
       if (battleFpsLastFrame !== undefined && now > battleFpsLastFrame) {
         battleFpsFrames++;
         battleFpsSeconds += (now - battleFpsLastFrame) / 1000;
@@ -349,9 +349,9 @@ async function startBattle(orientation: OrientationManager, returnToMenu: () => 
     audio.setVisible(!document.hidden);
     if (document.hidden) {
       resetGestures();
-      lan?.network.suspendPrediction();
+      online?.network.suspendPrediction();
     } else if (!disposed) {
-      lan?.network.resumePrediction();
+      online?.network.resumePrediction();
       remote?.resumeLocalPresentation(performance.now());
       frameId = requestAnimationFrame(render);
     }
@@ -390,7 +390,7 @@ async function startBattle(orientation: OrientationManager, returnToMenu: () => 
   }
 
   const leaveDuel = document.querySelector<HTMLButtonElement>('#leave-duel')!;
-  leaveDuel.hidden = !lan?.network.creatorDuel;
+  leaveDuel.hidden = !online;
   if (!leaveDuel.hidden) {
     leaveDuel.addEventListener('click', () => {
       dispose();

@@ -11,11 +11,10 @@
     "predev": "node scripts/compile-map.mjs",
     "prebuild": "node scripts/compile-map.mjs",
     "typecheck:server": "tsc --noEmit -p server/tsconfig.json",
-    "predev:lan": "node scripts/compile-map.mjs",
-    "dev:lan": "concurrently --kill-others --names server,client \"tsx server/index.ts\" \"vite --host 0.0.0.0 --strictPort\"",
-    "preload:lan": "node scripts/compile-map.mjs",
-    "load:lan": "tsx server/load/run.ts",
-    "db:migrate": "tsx server/db/migrate.ts"
+    "db:migrate": "tsx server/db/migrate.ts",
+    "preserver": "node scripts/compile-map.mjs",
+    "server": "tsx server/index.ts",
+    "dev:server": "concurrently --kill-others --names server,client \"npm run server\" \"vite --host 0.0.0.0 --strictPort\""
   },
   "dependencies": {
     "@colyseus/core": "^0.18.30",

@@ -16,7 +16,7 @@ export class DuelInvites {
   }
 
   async open(id: string, signal: AbortSignal) {
-    const { connectCreatorDuel } = await import('./lan-client');
+    const { connectCreatorDuel } = await import('./battle-client');
     const headers = new Headers(this.headers);
     headers.delete('Content-Type');
     const response = await fetch(new URL(`/api/duel-invites/${id}/seat`, this.apiUrl), {

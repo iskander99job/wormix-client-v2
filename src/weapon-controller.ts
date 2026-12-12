@@ -24,14 +24,6 @@ export class WeaponController {
 
   get selected() { return Object.hasOwn(weapons, this.key) ? weapons[this.key] : undefined; }
 
-  checkpointState(slotOf: (actor: CharacterController) => number) {
-    return {
-      available: [defaultWeapon], ammo: null, equipped: this.key, angle: this.aim.angle, power: this.power,
-      chargingSlot: this.charging ? slotOf(this.charging) : null,
-      pendingShot: this.pending ? { slot: slotOf(this.pending.shooter), power: this.pending.power } : null,
-    };
-  }
-
   select(key: string) {
     this.detach();
     if (key === this.key) return;

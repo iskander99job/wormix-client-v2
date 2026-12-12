@@ -6,20 +6,11 @@ import type { ProjectilePose } from '../projectile-manager';
 import type { PresentationCue } from '../presentation-cue';
 import type { MapId } from '../maps';
 
-export const duelRoom = 'lan-duel';
-export const privateDuelRoom = 'lan-private-duel';
-export const inviteLifetimeMs = 10 * 60 * 1000;
 export const inviteExpiredCloseCode = 4100;
-export const inviteRoomIdPattern = /^invite-[0-9a-f]{32}$/;
-export const lanResumeKey = 'wormix.lan.reconnection';
-export const lanPort = 2567;
 export const snapshotIntervalMs = 50;
-export const reconnectSeconds = 60;
 export const inputSequenceVersion = 1;
 export const movementPredictionVersion = 1;
 export const movementInputLifetimeTicks = 15;
-
-export class InviteError extends Error {}
 
 export type TerrainRevision = number;
 export type TerrainHash = string;

@@ -213,7 +213,7 @@
                   <span class="game-mode-reward"><img src="/src/assets/ui/Icon_ColorIcon_Coin_l.png" alt="Монеты" draggable="false">+50</span>
                   <span class="game-mode-reward"><img src="/src/assets/ui/game-modes/reward-crown.svg" alt="Короны" draggable="false">+20</span>
                 </div>
-                <button class="game-mode-start" type="button" id="lan-invite">Пригласить друга</button>
+                <button class="game-mode-start" type="button" id="duel-invite">Пригласить друга</button>
               </section>
               <section id="mode-missions" class="game-mode-panel" role="tabpanel" aria-labelledby="mode-tab-missions" inert>
                 <button class="game-mode-mission" type="button" data-difficulty="easy">
@@ -244,23 +244,6 @@
                 <span class="game-popup-spinner" aria-hidden="true"></span>
                 <p id="loading-status" role="status"></p>
                 <button type="button" class="popup-cancel" hidden>Отмена</button>
-              </div>
-            </section>
-            <section class="game-popup" id="lobby-search" role="dialog" aria-modal="true" aria-labelledby="search-title" hidden>
-              <h2 id="search-title">Поиск соперника</h2>
-              <div class="game-popup-body">
-                <div class="search-versus" aria-hidden="true">
-                  <svg viewBox="0 0 120 120" aria-hidden="true"><circle cx="58" cy="56" r="49" fill="#13d1e9" stroke="#e8f9ff" stroke-width="5"/><circle cx="58" cy="40" r="14" fill="white"/><path d="M30 84Q30 59 45 59H71Q86 59 86 84Q86 87 82 87H34Q30 87 30 84Z" fill="white"/></svg>
-                  <span>VS</span>
-                  <svg viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="56" r="49" fill="#eeedf7"/><circle cx="60" cy="56" r="40" fill="none" stroke="#c1b8df" stroke-width="2.5" stroke-dasharray="5 6"/><text x="60" y="75" text-anchor="middle" font-size="57" font-weight="800" fill="#a291d0">?</text></svg>
-                </div>
-                <p id="lan-status" role="status"></p>
-                <div id="lan-invite-share" hidden>
-                  <input id="lan-invite-link" type="url" aria-label="Ссылка-приглашение" readonly>
-                  <button id="lan-copy-invite" type="button">Скопировать ссылку</button>
-                  <span id="lan-copy-status" role="status"></span>
-                </div>
-                <button class="popup-cancel" type="button">Отмена</button>
               </div>
             </section>
             <section class="game-popup" id="lobby-error" role="alertdialog" aria-modal="true" aria-labelledby="error-title" aria-describedby="error-message" hidden>

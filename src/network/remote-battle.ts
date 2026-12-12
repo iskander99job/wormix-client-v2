@@ -14,7 +14,7 @@ import { WeaponView } from '../weapon-view';
 import { weapons } from '../weapon-config';
 import type { WeaponConfig } from '../weapon-config';
 import { OnlineNotice } from '../ui/notifications/online-notice';
-import type { LanClient } from './lan-client';
+import type { BattleClient } from './battle-client';
 import { movementPredictionVersion, snapshotIntervalMs } from './protocol';
 import type { BattleSnapshot, FighterPose } from './protocol';
 
@@ -50,7 +50,7 @@ class RemoteFighter {
     this.place(x, y, pose, pose.visible, pose.canAim, flipProgress, delta);
   }
 
-  renderPrediction(prediction: NonNullable<LanClient['predictedPose']>, canAim: boolean, delta: number) {
+  renderPrediction(prediction: NonNullable<BattleClient['predictedPose']>, canAim: boolean, delta: number) {
     const { position, pose } = prediction;
     this.place(position.x, position.y, pose, true, canAim, pose.flipProgress, delta);
   }
@@ -99,7 +99,7 @@ export class RemoteBattle implements WeaponInputPort {
   private aimChanged = false;
   private resultAnnounced = false;
 
-  private constructor(private readonly network: LanClient, world: Container, private readonly emit: EmitCue,
+  private constructor(private readonly network: BattleClient, world: Container, private readonly emit: EmitCue,
     private readonly art: CharacterArt, private readonly weaponArt: WeaponArt) {
     const { players, fighters, slot, maxHp } = network.info;
     world.addChild(this.layer);
@@ -112,7 +112,7 @@ export class RemoteBattle implements WeaponInputPort {
     this.indicator.hidden = false;
   }
 
-  static async load(network: LanClient, world: Container, terrain: DestructibleTerrain, emit: EmitCue, signal: AbortSignal) {
+  static async load(network: BattleClient, world: Container, terrain: DestructibleTerrain, emit: EmitCue, signal: AbortSignal) {
     const art = await loadCharacterArt();
     let weaponArt: WeaponArt | undefined;
     try {
@@ -390,8 +390,7 @@ export class RemoteBattle implements WeaponInputPort {
       if (hp < this.lastHp[slot]) this.hud.damage(this.lastHp[slot] - hp, view.x, view.y);
       this.lastHp[slot] = hp;
     });
-    const pauseMessage = this.network.reconnecting ? 'Переподключение к бою…' :
-      this.network.paused ? `Соперник отключился. ${this.network.pauseStatus ?? 'Ждём переподключения'}` : undefined;
+    const pauseMessage = this.network.paused ? `Соперник отключился. ${this.network.pauseStatus ?? 'Ждём переподключения'}` : undefined;
     this.notice.update(pauseMessage, this.finished, now);
     const playerId = this.network.info.players[state.activeSlot]?.id;
     this.hud.render(now, shake, { ...state, playerId,

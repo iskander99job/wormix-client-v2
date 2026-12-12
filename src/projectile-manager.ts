@@ -3,7 +3,6 @@ import type { EmitCue } from './presentation-cue';
 import type * as Rapier from '@dimforge/rapier2d-compat';
 import { characterConfig } from './character-config';
 import { unitsPerMeter as scale } from './physics-units';
-import { weapons } from './weapon-config';
 import type { Point, WeaponConfig } from './weapon-config';
 import type { ExplosionSystem } from './explosion-system';
 
@@ -51,22 +50,6 @@ export class ProjectileManager {
 
   get count() { return this.projectiles.size; }
 
-  checkpointState(ownerSlot: (handle: number) => number) {
-    return {
-      serial: this.serial,
-      active: Array.from(this.projectiles.values(), ({ id, body, owner, config, age }) => {
-        const { x, y } = body.translation();
-        const velocity = body.linvel();
-        const force = body.userForce();
-        return {
-          id, ownerSlot: ownerSlot(owner), weapon: Object.keys(weapons).find((key) => weapons[key] === config),
-          position: { x: x * scale, y: y * scale },
-          velocity: { x: velocity.x * scale, y: velocity.y * scale },
-          force: { ...force }, rotation: body.rotation(), angularVelocity: body.angvel(), sleeping: body.isSleeping(), age,
-        };
-      }),
-    };
-  }
   ignores(collider: Rapier.Collider) { return this.projectiles.has(collider.handle); }
 
   private readonly hooks: Rapier.PhysicsHooks = {

@@ -3,12 +3,10 @@ import { keepDialogFocus } from './focus';
 
 const layer = document.querySelector<HTMLElement>('#lobby-popup-layer')!;
 const loading = layer.querySelector<HTMLElement>('#lobby-loading')!;
-const search = layer.querySelector<HTMLElement>('#lobby-search')!;
 const error = layer.querySelector<HTMLElement>('#lobby-error')!;
 const loadingStatus = loading.querySelector<HTMLElement>('#loading-status')!;
 const errorMessage = error.querySelector<HTMLElement>('#error-message')!;
 const loadingCancel = loading.querySelector<HTMLButtonElement>('button')!;
-const searchCancel = search.querySelector<HTMLButtonElement>('.popup-cancel')!;
 const acknowledge = error.querySelector<HTMLButtonElement>('button')!;
 
 export function createLobbyDialogs(modes: HTMLDialogElement) {
@@ -21,7 +19,6 @@ export function createLobbyDialogs(modes: HTMLDialogElement) {
       ? document.activeElement as HTMLElement : null;
     layer.hidden = false;
     loading.hidden = panel !== loading;
-    search.hidden = panel !== search;
     error.hidden = panel !== error;
     modes.inert = true;
     onDismiss = dismiss;
@@ -41,7 +38,7 @@ export function createLobbyDialogs(modes: HTMLDialogElement) {
   }
 
   const dismiss = () => onDismiss?.();
-  loadingCancel.onclick = searchCancel.onclick = acknowledge.onclick = dismiss;
+  loadingCancel.onclick = acknowledge.onclick = dismiss;
   layer.onkeydown = (event) => {
     if (event.key === 'Escape') {
       event.preventDefault();
@@ -70,10 +67,6 @@ export function createLobbyDialogs(modes: HTMLDialogElement) {
       loadingStatus.textContent = message;
       loadingCancel.hidden = !cancel;
       show(loading, cancel ? loadingCancel : loading, cancel);
-    },
-    search(message: string, cancel: () => void) {
-      search.querySelector<HTMLElement>('#lan-status')!.textContent = message;
-      show(search, searchCancel, cancel);
     },
     error(message: string, title = 'Ошибка') {
       error.querySelector<HTMLElement>('#error-title')!.textContent = title;

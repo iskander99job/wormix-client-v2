@@ -9,14 +9,13 @@ export class InputHistory {
   private mode?: 'legacy' | 'sequenced';
   private session?: string;
   private turn?: number;
-  private awaitingSession = false;
   private lastSent = 0;
   private acknowledged = 0;
   private discardedThrough = 0;
   private readonly commands: PendingMove[] = [];
 
   get supportsSequencing() { return this.mode === 'sequenced'; }
-  get inputSession() { return this.awaitingSession ? undefined : this.session; }
+  get inputSession() { return this.session; }
   get nextSequence() { return this.lastSent + 1; }
   get pending(): readonly PendingMove[] { return this.commands; }
   get continuous() { return this.discardedThrough <= this.acknowledged; }
@@ -27,18 +26,12 @@ export class InputHistory {
     const ack = state.lastProcessedInputSeq?.[slot];
     if (state.inputSequenceVersion !== inputSequenceVersion || !session ||
         typeof ack !== 'number' || !Number.isSafeInteger(ack) || ack < 0) return false;
-    return this.awaitingSession ? session !== this.session : session === this.session && ack >= this.acknowledged;
+    return session === this.session && ack >= this.acknowledged;
   }
 
   commandForAck(ack: number | undefined) {
     if (ack === undefined || ack <= this.acknowledged) return;
     return this.commands.find((command) => command.inputSeq === ack);
-  }
-
-  beginConnection() {
-    this.clear();
-    if (this.supportsSequencing) this.awaitingSession = true;
-    else this.mode = undefined;
   }
 
   observe(state: BattleSnapshot, slot: number) {
@@ -49,13 +42,6 @@ export class InputHistory {
         typeof ack !== 'number' || !Number.isSafeInteger(ack) || ack < 0) {
       this.mode ??= 'legacy';
       return;
-    }
-    if (this.awaitingSession) {
-      if (session === this.session) return;
-      this.awaitingSession = false;
-      this.session = undefined;
-      this.turn = undefined;
-      this.lastSent = this.acknowledged = this.discardedThrough = 0;
     }
     if (this.session !== undefined && this.session !== session) return;
     this.mode = 'sequenced';
