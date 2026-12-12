@@ -67,7 +67,7 @@ export class CharacterController {
     private readonly index: number,
     private readonly occupiedSpawn: (x: number, y: number) => boolean,
     private readonly characterObstacle: (collider: Rapier.Collider) => boolean,
-    private readonly onFall: () => boolean,
+    private readonly onFall: (touchesWater: boolean) => boolean,
     private readonly emit: EmitCue,
     private readonly spawnColumns: readonly number[],
     private readonly waterY?: number,
@@ -198,7 +198,7 @@ export class CharacterController {
     const margin = config.respawnMargin;
     const touchesWater = this.waterY !== undefined && y + height >= this.waterY;
     if (this.pendingSpawn || touchesWater || x < -margin || x > this.width + margin || y > this.mapHeight + margin) {
-      if (this.pendingSpawn || !this.onFall()) this.respawn();
+      if (this.pendingSpawn || !this.onFall(touchesWater)) this.respawn();
       return;
     }
     this.terrainDirty = false;

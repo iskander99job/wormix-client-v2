@@ -15,10 +15,16 @@ import { weapons } from '../weapon-config';
 import type { WeaponConfig } from '../weapon-config';
 import { OnlineNotice } from '../ui/notifications/online-notice';
 import type { LanClient } from './lan-client';
-import { snapshotIntervalMs } from './protocol';
-import type { FighterPose } from './protocol';
+import { movementPredictionVersion, snapshotIntervalMs } from './protocol';
+import type { BattleSnapshot, FighterPose } from './protocol';
 
 const inputHeartbeatMs = 50;
+const visualHoldMs = 150;
+const recentSnapshotMs = 350;
+const temporaryInterruptions = new Set([
+  'Terrain', 'Terrain changed', 'Stale snapshot', 'Snapshot gap', 'Frame backlog',
+  'Replay limit', 'ACK delayed', 'No usable snapshot',
+]);
 
 const mix = (a: number, b: number, alpha: number) => a + (b - a) * alpha;
 
@@ -76,6 +82,16 @@ export class RemoteBattle implements WeaponInputPort {
   private inputHeartbeat?: number;
   private direction: CharacterCommand['direction'] = 0;
   private movementTurn?: number;
+  private movementNeedsSync = false;
+  private sentDirection: CharacterCommand['direction'] = 0;
+  private readonly localRender = {
+    turn: -1, phase: undefined as BattleSnapshot['phase'] | undefined, activeSlot: -1,
+    session: undefined as string | undefined, epoch: undefined as number | undefined, at: -Infinity,
+  };
+  private holdUntil = 0;
+  private holdingWater = false;
+  private localAuthority?: BattleSnapshot;
+  private localResumeSequence?: number;
   private clearMovement?: () => void;
   private unsubscribe?: () => void;
   private desiredAngle = 0;
@@ -114,7 +130,7 @@ export class RemoteBattle implements WeaponInputPort {
   get localFacing() { return this.fighters[this.network.info.slot].facing; }
   get retreating() { return this.network.latest?.phase === 'RETREAT'; }
   private get localTurn() { return this.network.latest?.activeSlot === this.network.info.slot; }
-  get canMove() { return !this.finished && !this.network.paused && this.localTurn && this.hud.inputOpen && !!this.network.latest?.canMove; }
+  get canMove() { return this.network.connected && !this.finished && !this.network.paused && this.localTurn && this.hud.inputOpen && !!this.network.latest?.canMove; }
   get canControl() { return !this.finished && !this.network.paused && this.localTurn && this.hud.inputOpen && !!this.network.latest?.canAim; }
   get canAim() { return this.canControl; }
   get angle() {
@@ -149,30 +165,68 @@ export class RemoteBattle implements WeaponInputPort {
       return;
     }
     if (!this.canMove || document.hidden || (direction === this.direction && !jump)) return;
-    if (!this.network.send({ type: 'move', direction, jump })) {
+    if (!this.sendMovement(direction, jump)) {
       this.clearMovement?.();
+      this.clearMovementSync();
       return;
     }
     if (direction === this.direction) return;
 
-    window.clearInterval(this.inputHeartbeat);
     this.direction = direction;
-    if (direction === 0) return;
     this.movementTurn = this.network.latest?.turn;
+    this.restartHeartbeat();
+  }
+
+  private sendMovement(direction: CharacterCommand['direction'], jump?: CharacterCommand['jump']) {
+    if (!this.network.terrainMatches) {
+      // Only the currently held direction is eligible for resending.
+      this.movementNeedsSync = direction !== 0 || this.sentDirection !== 0;
+      return true;
+    }
+    if (!this.network.send({ type: 'move', direction, jump })) return false;
+    this.sentDirection = direction;
+    this.movementNeedsSync = false;
+    return true;
+  }
+
+  private restartHeartbeat() {
+    window.clearInterval(this.inputHeartbeat);
+    if (!this.direction) return;
     this.inputHeartbeat = window.setInterval(() => {
-      if (!this.canMove || document.hidden || !this.network.send({ type: 'move', direction: this.direction })) {
+      if (!this.canMove || document.hidden || !this.sendMovement(this.direction)) {
         this.clearMovement?.();
+        this.clearMovementSync();
       }
     }, inputHeartbeatMs);
   }
 
   private stopMovement() {
     if (this.direction === 0) return;
-    window.clearInterval(this.inputHeartbeat);
     this.direction = 0;
-    if (this.localTurn && this.movementTurn === this.network.latest?.turn) {
-      this.network.send({ type: 'move', direction: 0 });
+    this.restartHeartbeat();
+    if (this.localTurn && this.movementTurn === this.network.latest?.turn && this.network.connected && !this.network.paused &&
+        (this.network.terrainMatches || !document.hidden)) {
+      this.sendMovement(0);
     }
+    if (document.hidden) this.clearMovementSync();
+  }
+
+  private clearMovementSync() {
+    this.movementNeedsSync = false;
+    this.sentDirection = 0;
+  }
+
+  resumeLocalPresentation(now: number) {
+    const shortGap = now - this.localRender.at <= recentSnapshotMs;
+    this.holdUntil = shortGap && this.localRender.epoch !== undefined ? now + visualHoldMs : 0;
+    if (!shortGap) {
+      this.localRender.at = -Infinity;
+      this.localRender.epoch = undefined;
+    }
+    this.holdingWater = false;
+    this.localAuthority = undefined;
+    this.localResumeSequence = this.network.latest?.sequence ?? 0;
+    this.clearMovementSync();
   }
 
   bindInput(clearMovement: () => void, cancelWeapon: () => void) {
@@ -188,9 +242,19 @@ export class RemoteBattle implements WeaponInputPort {
         this.desiredTurn = -1;
         this.aimChanged = false;
         clearMovement();
+        this.clearMovementSync();
         cancelWeapon();
-      } else if (canMove && !nextCanMove) {
-        clearMovement();
+      } else if (!nextCanMove || document.hidden) {
+        if (canMove) clearMovement();
+        this.clearMovementSync();
+      } else if (!this.network.terrainMatches) {
+        if (this.direction) this.movementNeedsSync = true;
+      } else if (this.movementNeedsSync) {
+        if (this.sendMovement(this.direction)) this.restartHeartbeat();
+        else {
+          clearMovement();
+          this.clearMovementSync();
+        }
       }
       canMove = nextCanMove;
     });
@@ -201,6 +265,77 @@ export class RemoteBattle implements WeaponInputPort {
       this.aimChanged = false;
       this.network.checkTerrain();
     }, snapshotIntervalMs);
+  }
+
+  private renderLocalFighter(now: number, delta: number, latest: BattleSnapshot,
+    from: BattleSnapshot, to: BattleSnapshot, alpha: number) {
+    const slot = this.network.info.slot;
+    const fighter = this.fighters[slot];
+    const server = latest.fighters[slot];
+    const previous = this.localRender;
+    const session = latest.inputSessions?.[slot] ?? undefined;
+    const supported = latest.movementPredictionVersion === movementPredictionVersion;
+    const sameContext = previous.turn === latest.turn && previous.activeSlot === latest.activeSlot &&
+      previous.session === session && previous.phase === latest.phase;
+    const canPredict = supported && this.network.connected && !this.network.paused && !latest.result &&
+      server.visible && server.hp > 0 && latest.activeSlot === slot && latest.canMove &&
+      (latest.phase === 'PLAYER_CONTROL' || latest.phase === 'RETREAT');
+    const recent = now - this.network.latestSnapshotAt <= recentSnapshotMs;
+    const blast = !!latest.movementPrediction?.fighter.blastTime;
+    const reason = this.network.predictionInterruption;
+    const transitionAllowed = !reason || reason === 'Hidden' || reason === 'Fall' || temporaryInterruptions.has(reason);
+    const canCarry = canPredict && sameContext && transitionAllowed && !blast && fighter.view.visible &&
+      Number.isFinite(server.x) && Number.isFinite(server.y);
+    let prediction = canPredict ? this.network.predictedPose : undefined;
+
+    if (!canCarry) {
+      this.holdUntil = 0;
+      this.holdingWater = false;
+    }
+    if (prediction) {
+      if (canCarry && recent && !this.holdingWater && now - previous.at <= visualHoldMs &&
+          previous.epoch !== prediction.epoch && this.network.terrainMatches &&
+          (reason === 'Hidden' || (reason && temporaryInterruptions.has(reason)))) {
+        this.network.bridgePrediction(now, fighter.view.x, fighter.view.y);
+        prediction = this.network.predictedPose ?? prediction;
+      }
+      this.holdUntil = 0;
+      this.holdingWater = false;
+      this.localAuthority = undefined;
+      fighter.renderPrediction(prediction, server.canAim, delta);
+    } else {
+      if (canCarry && previous.epoch !== undefined) {
+        const waterUntil = this.network.waterConfirmationUntil;
+        this.holdingWater = waterUntil > now;
+        if (this.holdingWater) this.holdUntil = waterUntil;
+        else if (recent && reason && temporaryInterruptions.has(reason)) this.holdUntil = now + visualHoldMs;
+      }
+      const holding = canCarry && now < this.holdUntil && (this.holdingWater || recent) &&
+        this.network.canHoldVisualPosition(fighter.view.x, fighter.view.y);
+      if (!holding) {
+        this.holdUntil = 0;
+        const shown = alpha < 1 ? from : to;
+        if (this.localResumeSequence !== undefined && shown.sequence > this.localResumeSequence) this.localResumeSequence = undefined;
+        const useLatest = canPredict || previous.epoch !== undefined || this.localResumeSequence !== undefined ||
+          !server.visible || server.hp <= 0 || !!latest.result || (supported && !this.network.connected);
+        if (useLatest) this.localAuthority = latest;
+        // Keep the last authoritative pose until interpolation reaches it.
+        if (this.localAuthority && (useLatest || shown.sequence < this.localAuthority.sequence)) {
+          const authoritative = this.localAuthority.fighters[slot];
+          fighter.render(authoritative, authoritative, 1, delta);
+        } else {
+          this.localAuthority = undefined;
+          fighter.render(from.fighters[slot], to.fighters[slot], alpha, delta);
+        }
+      }
+    }
+    previous.turn = latest.turn;
+    previous.phase = latest.phase;
+    previous.activeSlot = latest.activeSlot;
+    previous.session = session;
+    previous.epoch = prediction?.epoch;
+    previous.at = now;
+    return !!prediction || this.holdUntil > now || (canPredict && this.localAuthority !== undefined);
   }
 
   renderScene(now: number, delta: number) {
@@ -219,10 +354,9 @@ export class RemoteBattle implements WeaponInputPort {
     const angle = shown.activeSlot === this.network.info.slot && shown.turn === latest.turn ? this.angle : shown.angle;
     this.weaponView.mount(actor, equipped, angle);
     const localSlot = this.network.info.slot;
-    const prediction = this.network.predictedPose;
+    const localFocus = this.renderLocalFighter(now, delta, latest, from, to, alpha);
     this.fighters.forEach((fighter, slot) => {
-      if (slot === localSlot && prediction) fighter.renderPrediction(prediction, latest.fighters[slot].canAim, delta);
-      else fighter.render(from.fighters[slot], to.fighters[slot], alpha, delta);
+      if (slot !== localSlot) fighter.render(from.fighters[slot], to.fighters[slot], alpha, delta);
     });
     const power = from.turn === to.turn && from.activeSlot === to.activeSlot && to.power >= from.power
       ? mix(from.power, to.power, alpha) : shown.power;
@@ -243,7 +377,7 @@ export class RemoteBattle implements WeaponInputPort {
       this.resultAnnounced = true;
       this.emit({ type: latest.result.winnerId === this.network.info.players[this.network.info.slot].id ? 'victory' : 'defeat' });
     }
-    const focus = prediction ? this.fighters[localSlot] : actor;
+    const focus = localFocus ? this.fighters[localSlot] : actor;
     return (!this.retreating && this.projectileView.followTarget) || focus?.view || this.fighters[localSlot].view;
   }
 

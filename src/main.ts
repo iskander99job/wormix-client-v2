@@ -342,7 +342,6 @@ async function startBattle(orientation: OrientationManager, returnToMenu: () => 
   function syncVisibility() {
     cancelAnimationFrame(frameId);
     physics?.resetClock();
-    lan?.network.resetPrediction();
     lastFrame = undefined;
     fpsStart = undefined;
     fpsFrames = 0;
@@ -350,7 +349,10 @@ async function startBattle(orientation: OrientationManager, returnToMenu: () => 
     audio.setVisible(!document.hidden);
     if (document.hidden) {
       resetGestures();
+      lan?.network.suspendPrediction();
     } else if (!disposed) {
+      lan?.network.resumePrediction();
+      remote?.resumeLocalPresentation(performance.now());
       frameId = requestAnimationFrame(render);
     }
   }

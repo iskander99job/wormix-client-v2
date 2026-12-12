@@ -24,6 +24,7 @@ const recoverySnapshotAgeMs = 100;
 const recentBasisAgeMs = 150;
 const maxSeedAgeMs = 250;
 const maxAutonomousMs = 400;
+const waterConfirmationMs = 350;
 const stepMs = timestep * 1000;
 const idle: CharacterCommand = { direction: 0 };
 
@@ -103,6 +104,13 @@ export class MovementPrediction {
   private expires = 0;
   private consumed = false;
   private fell = false;
+  private hitWater = false;
+  private waterUntil = 0;
+  private waterTurn?: number;
+  private waterSession?: string;
+  private frameTime = 0;
+  private renderEpoch = 0;
+  resetReason?: string;
   private queriesDirty = true;
   private terrainError?: Error;
   private lastTime?: number;
@@ -118,7 +126,7 @@ export class MovementPrediction {
       this.colliders.build();
       this.actor = new CharacterController(api, this.world, map.worldWidth, map.worldHeight,
         (x, y, radius) => this.colliders.overlapsSolid(x, y, radius), slot, () => false,
-        () => true, () => { this.fell = true; return true; }, () => {}, map.spawnPoints.map(({ x }) => x), map.waterY);
+        () => true, (water) => { this.fell = true; this.hitWater = water; return true; }, () => {}, map.spawnPoints.map(({ x }) => x), map.waterY);
     } catch (error) {
       this.world.free();
       throw error;
@@ -150,21 +158,44 @@ export class MovementPrediction {
   get renderPose() {
     if (!this.basis) return;
     const position = this.smoothing.active ? this.visualPosition : this.actor.position;
-    return { position, pose: this.actor.movementPose(timestep) };
+    return { position, pose: this.actor.movementPose(timestep), epoch: this.renderEpoch };
   }
 
   get visualOffsetLength() {
     return this.smoothing.active ? Math.hypot(this.smoothing.x, this.smoothing.y) : 0;
   }
 
-  private visualPathIsClear() {
+  get waterConfirmationUntil() { return this.waterUntil; }
+
+  canHoldVisualPosition(x: number, y: number) {
+    // Conservatively enclose the capsule using the current chunk geometry.
+    // These queries are usable even before Rapier refreshes its broad phase.
+    const radius = characterConfig.radius + characterConfig.halfSegment - characterConfig.collisionOffset / 2;
+    return !this.terrainError && !this.colliders.overlapsSolid(x, y, radius);
+  }
+
+  bridgeRenderPosition(now: number, x: number, y: number) {
+    if (!this.basis) return;
+    this.smoothing.reset();
+    this.smoothing.compensate(now, x - this.actor.position.x, y - this.actor.position.y);
+    this.updateVisualPosition();
+  }
+
+  private updateVisualPosition() {
+    if (!this.smoothing.active) return false;
     const { x, y } = this.actor.position;
     this.visualOrigin.x = x / unitsPerMeter;
     this.visualOrigin.y = y / unitsPerMeter;
     this.visualSweep.x = this.smoothing.x / unitsPerMeter;
     this.visualSweep.y = this.smoothing.y / unitsPerMeter;
-    return !this.world.castShape(this.visualOrigin, 0, this.visualSweep, this.visualCapsule, 0, 1, true,
-      this.visualQueryFlags);
+    if (this.world.castShape(this.visualOrigin, 0, this.visualSweep, this.visualCapsule, 0, 1, true,
+      this.visualQueryFlags)) {
+      this.smoothing.reset();
+      return false;
+    }
+    this.visualPosition.x = x + this.smoothing.x;
+    this.visualPosition.y = y + this.smoothing.y;
+    return true;
   }
 
   inputAt(tick: number): Readonly<PredictedTick> | undefined {
@@ -179,6 +210,12 @@ export class MovementPrediction {
     if (this.terrainError) throw this.terrainError;
     if (snapshot === this.observed) return;
     this.observed = snapshot;
+    if (this.waterUntil) {
+      const fighter = snapshot.movementPrediction?.fighter;
+      if (this.waterTurn === snapshot.turn && this.waterSession === session &&
+          (receivedAt < this.waterUntil || !fighter || (!fighter.grounded && fighter.velocity.y > 0))) return;
+      this.waterUntil = 0;
+    }
     const context = this.candidates.at(-1) ?? this.basis;
     if (context && (context.session !== session || context.snapshot.turn !== snapshot.turn ||
         context.snapshot.activeSlot !== snapshot.activeSlot || context.snapshot.terrainRevision !== snapshot.terrainRevision ||
@@ -285,13 +322,14 @@ export class MovementPrediction {
     this.restoreActor(seed.fighter);
     this.clearCommands();
     this.basis = candidate;
+    if (!previous) this.renderEpoch++;
     this.baseLocalTick = this.tick = anchor;
     this.input.direction = seed.heldDirection;
     this.input.jump = undefined;
     this.inputSeq = candidate.ack;
     this.jumpInputSeq = undefined;
     this.expires = anchor + seed.remainingTicks;
-    this.fell = false;
+    this.fell = this.hitWater = false;
     for (const command of pending) {
       if (!this.matchesCommand(candidate, command, characterId)) continue;
       const tick = this.commandTick(command);
@@ -406,17 +444,11 @@ export class MovementPrediction {
   }
 
   advance(now: number, pending: readonly PendingMove[], characterId: string) {
+    this.frameTime = now;
     this.smoothing.advance(now);
     this.smoothedThisFrame = false;
     this.advancePhysics(now, pending, characterId);
-    if (!this.smoothing.active) return;
-    if (!this.visualPathIsClear()) {
-      this.smoothing.reset();
-      return;
-    }
-    this.visualPosition.x = this.actor.position.x + this.smoothing.x;
-    this.visualPosition.y = this.actor.position.y + this.smoothing.y;
-    if (this.smoothedThisFrame) this.diagnostics?.recordSmoothed();
+    if (this.updateVisualPosition() && this.smoothedThisFrame) this.diagnostics?.recordSmoothed();
   }
 
   private advancePhysics(now: number, pending: readonly PendingMove[], characterId: string) {
@@ -464,6 +496,11 @@ export class MovementPrediction {
     this.actor.afterStep(timestep);
     if (probe) return;
     if (this.fell) {
+      if (this.hitWater) {
+        this.waterUntil = this.frameTime + waterConfirmationMs;
+        this.waterTurn = this.basis?.snapshot.turn;
+        this.waterSession = this.basis?.session;
+      }
       this.reset('Fall');
       return;
     }
@@ -487,6 +524,10 @@ export class MovementPrediction {
   }
 
   reset(reason: string) {
+    if (this.basis || reason !== 'Terrain') this.resetReason = reason;
+    if (reason !== 'Fall' && reason !== 'Terrain' && reason !== 'Terrain changed' && reason !== 'Stale snapshot') {
+      this.waterUntil = 0;
+    }
     this.smoothing.reset();
     if (this.basis) this.diagnostics?.fallback(reason);
     this.inputPhaseOffset = undefined;

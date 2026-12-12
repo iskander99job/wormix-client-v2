@@ -85,6 +85,8 @@ export class LanClient {
   private readonly predictionArrivals = new RecentTiming();
   private readonly predictionRoundTrips = new RecentTiming();
   private predictionOffset?: number;
+  private terrainGap = false;
+  private predictionAfter = -Infinity;
   private revision = 0;
   private hash = '';
   private lastRequest = -Infinity;
@@ -173,9 +175,32 @@ export class LanClient {
     const seconds = Math.ceil(Math.max(0, (deadline ?? performance.now()) - performance.now()) / 1000);
     return `${this.restoring ? 'Переподключение' : 'Ожидание соперника'} · ${seconds} с`;
   }
-  private get terrainMatches() {
+  get terrainMatches() {
     const state = this.latest;
-    return !!state && state.terrainRevision === this.revision && state.terrainHash === this.hash;
+    return !this.terrainGap && !!state && state.terrainRevision === this.revision && state.terrainHash === this.hash;
+  }
+
+  get connected() { return !this.closed && this.room.connection.isOpen; }
+  get latestSnapshotAt() { return this.received.at(-1)?.at ?? -Infinity; }
+  get waterConfirmationUntil() { return this.prediction?.waterConfirmationUntil ?? 0; }
+  get predictionInterruption() { return this.prediction?.resetReason; }
+
+  canHoldVisualPosition(x: number, y: number) {
+    return this.prediction?.canHoldVisualPosition(x, y) === true;
+  }
+
+  bridgePrediction(now: number, x: number, y: number) {
+    this.prediction?.bridgeRenderPosition(now, x, y);
+  }
+
+  suspendPrediction() {
+    this.inputHistory.clear();
+    this.resetPrediction();
+  }
+
+  resumePrediction() {
+    this.predictionAfter = performance.now();
+    this.resetPrediction();
   }
 
   get terrainIndicator() { return `Terrain r${this.revision} · ${this.hash}`; }
@@ -262,7 +287,7 @@ export class LanClient {
     }
     const now = performance.now();
     const received = this.received.at(-1)!;
-    if (now - received.at > maxPredictionSnapshotAgeMs || now < this.retryPredictionAt) return;
+    if (received.at < this.predictionAfter || now - received.at > maxPredictionSnapshotAgeMs || now < this.retryPredictionAt) return;
     if (this.prediction) {
       const serverAt = this.predictionOffset === undefined ? received.at :
         Math.min(received.at, snapshot.tick * tickMs + this.predictionOffset);
@@ -297,10 +322,11 @@ export class LanClient {
     this.predictionRoundTrips.clear();
     this.resetPrediction('Connection');
     this.inputHistory.clear();
-    if (!this.room.reconnection.enabled) return;
-    this.restoring = true;
-    this.receivedRestoreSnapshot = false;
-    this.localDeadline ??= performance.now() + reconnectSeconds * 1000;
+    if (this.room.reconnection.enabled) {
+      this.restoring = true;
+      this.receivedRestoreSnapshot = false;
+      this.localDeadline ??= performance.now() + reconnectSeconds * 1000;
+    }
     this.events.dispatchEvent(new Event('change'));
   };
 
@@ -373,15 +399,22 @@ export class LanClient {
   private updateTerrain(update: TerrainUpdate) {
     if (!this.terrain || update.revision < this.revision) return;
     if (!update.full && update.revision !== this.revision + 1) {
+      this.terrainGap = true;
       this.resetPrediction('Terrain');
       this.requestTerrain();
+      this.events.dispatchEvent(new Event('change'));
       return;
     }
     try {
       this.hash = applyTerrainUpdate(this.terrain, update);
-      if (this.hash === update.hash) this.revision = update.revision;
-      else if (update.full) throw Error('Геометрия грунта не совпадает с сервером.');
-      else this.requestTerrain();
+      if (this.hash === update.hash) {
+        this.revision = update.revision;
+        this.terrainGap = false;
+      } else if (update.full) throw Error('Геометрия грунта не совпадает с сервером.');
+      else {
+        this.terrainGap = true;
+        this.requestTerrain();
+      }
       this.finishSync();
     } catch (error) {
       console.error(error);
@@ -392,7 +425,7 @@ export class LanClient {
 
   checkTerrain() {
     const latest = this.latest;
-    if (latest && (latest.terrainRevision > this.revision ||
+    if (latest && (this.terrainGap || latest.terrainRevision > this.revision ||
         (latest.terrainRevision === this.revision && latest.terrainHash !== this.hash))) {
       this.requestTerrain();
     }
