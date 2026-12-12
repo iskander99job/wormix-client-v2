@@ -376,6 +376,8 @@ export class CharacterController {
 
   get colliderHandle() { return this.collider.handle; }
   get onGround() { return this.grounded; }
+  get activeJump() { return this.airborne; }
+  get rising() { return this.vy < 0; }
   get canAim() { return this.visible && !this.pendingSpawn && this.airborne !== 'backflip'; }
 
   get moving() {

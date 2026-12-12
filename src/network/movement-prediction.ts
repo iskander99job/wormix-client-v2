@@ -3,13 +3,15 @@ import { CharacterController } from '../character-controller';
 import type { CharacterCommand, MovementState } from '../character-controller';
 import type { MapConfig } from '../maps';
 import { characterConfig } from '../character-config';
+import { weapons } from '../weapon-config';
 import { createMovementWorld, timestep, unitsPerMeter } from '../physics-units';
 import { TerrainColliders } from '../terrain-colliders';
 import type { TerrainState } from '../terrain-state';
 import type { PendingMove } from './input-history';
 import type { PredictionDiagnostics } from './prediction-diagnostics';
 import { PredictionSmoothing } from './prediction-smoothing';
-import { movementInputLifetimeTicks } from './protocol';
+import { predictionSmoothingConfig } from './prediction-smoothing-config';
+import { movementInputLifetimeTicks, snapshotIntervalMs } from './protocol';
 import type { BattleSnapshot, MovementPredictionSeed } from './protocol';
 
 const historyLimit = 256;
@@ -24,11 +26,15 @@ const recoverySnapshotAgeMs = 100;
 const recentBasisAgeMs = 150;
 const maxSeedAgeMs = 250;
 const maxAutonomousMs = 400;
+const maxPhaseJumpMs = 1200;
 const waterConfirmationMs = 350;
 const stepMs = timestep * 1000;
 // TurnManager.countDown treats a remainder up to this value as zero.
 const phaseRemainderEpsilon = 1e-9;
 const idle: CharacterCommand = { direction: 0 };
+// An impulse can move the fighter between the explosion and publication.
+const blastCheckRadius = Math.max(...Object.values(weapons).map(({ explosion }) => explosion.forceRadius)) +
+  characterConfig.maxFallSpeed * snapshotIntervalMs / 1000;
 
 interface PredictedTick {
   tick: number;
@@ -36,6 +42,11 @@ interface PredictedTick {
   jumpInputSeq?: number;
   direction: CharacterCommand['direction'];
   jump?: CharacterCommand['jump'];
+  x: number;
+  y: number;
+  grounded: boolean;
+  rising: boolean;
+  flipping: boolean;
 }
 
 function finiteVector(vector: { x: number; y: number } | null | undefined) {
@@ -68,6 +79,14 @@ interface AuthoritativeMovement {
   movementEndTick: number;
 }
 
+interface PhaseJump {
+  snapshot: BattleSnapshot;
+  receivedAt: number;
+  until: number;
+  verifiedAt: number;
+  checked?: BattleSnapshot;
+}
+
 export class MovementPrediction {
   private readonly world: Rapier.World;
   private readonly colliders: TerrainColliders;
@@ -81,7 +100,7 @@ export class MovementPrediction {
   private smoothedThisFrame = false;
   private readonly unsubscribe: () => void;
   private readonly history = Array.from({ length: historyLimit }, (): PredictedTick => ({
-    tick: -1, inputSeq: 0, direction: 0,
+    tick: -1, inputSeq: 0, direction: 0, x: 0, y: 0, grounded: false, rising: false, flipping: false,
   }));
   private readonly commands = new Array<PendingMove | undefined>(queueLimit);
   private commandHead = 0;
@@ -89,7 +108,7 @@ export class MovementPrediction {
   private readonly input: CharacterCommand = { direction: 0 };
   private readonly readInput = () => {
     this.consumed = true;
-    return this.tick <= this.movementThrough && this.tick <= this.expires ? this.input : idle;
+    return !this.phaseJump && this.tick <= this.movementThrough && this.tick <= this.expires ? this.input : idle;
   };
 
   private basis?: AuthoritativeMovement;
@@ -106,12 +125,15 @@ export class MovementPrediction {
   private jumpInputSeq?: number;
   private expires = 0;
   private movementThrough = -Infinity;
+  private lastJumpTick = -Infinity;
+  private phaseJump?: PhaseJump;
   private consumed = false;
   private fell = false;
   private hitWater = false;
   private waterUntil = 0;
   private waterTurn?: number;
   private waterSession?: string;
+  private waterJump = false;
   private frameTime = 0;
   private renderEpoch = 0;
   resetReason?: string;
@@ -120,7 +142,7 @@ export class MovementPrediction {
   private lastTime?: number;
   private accumulator = 0;
 
-  constructor(api: typeof Rapier, terrain: TerrainState, map: MapConfig, slot: number,
+  constructor(api: typeof Rapier, terrain: TerrainState, map: MapConfig, private readonly slot: number,
     private readonly diagnostics?: PredictionDiagnostics) {
     this.world = createMovementWorld(api);
     this.visualCapsule = new api.Capsule(characterConfig.halfSegment / unitsPerMeter, characterConfig.radius / unitsPerMeter);
@@ -162,7 +184,7 @@ export class MovementPrediction {
   get renderPose() {
     if (!this.basis) return;
     const position = this.smoothing.active ? this.visualPosition : this.actor.position;
-    return { position, pose: this.actor.movementPose(timestep), epoch: this.renderEpoch };
+    return { position, pose: this.actor.movementPose(timestep), epoch: this.renderEpoch, phaseJump: !!this.phaseJump };
   }
 
   get visualOffsetLength() {
@@ -218,6 +240,77 @@ export class MovementPrediction {
         tick > this.tick || this.tick - tick >= historyLimit) return;
     const frame = this.history[this.historyIndex(tick)];
     if (frame.tick === tick) return frame;
+  }
+
+  continuePhaseJump(snapshot: BattleSnapshot, session: string, receivedAt: number) {
+    const previous = this.observed;
+    const leavingControl = snapshot.phase === 'PHYSICS_SETTLING'
+      ? previous?.phase === 'RETREAT' || previous?.phase === 'PLAYER_CONTROL'
+      : snapshot.phase === 'PROJECTILE_FLIGHT' && previous?.phase === 'RETREAT';
+    const afterControl = snapshot.phase === 'PROJECTILE_FLIGHT' || snapshot.phase === 'PHYSICS_SETTLING';
+    const sameTurn = previous && previous.turn === snapshot.turn && previous.activeSlot === snapshot.activeSlot;
+    if (!sameTurn || !afterControl) return false;
+
+    const server = snapshot.fighters[this.slot];
+    if (!finiteVector(server) || typeof server.grounded !== 'boolean' || typeof server.rising !== 'boolean') return false;
+    if (snapshot.movementPrediction?.fighter.blastTime || snapshot.cues.some((cue) => cue.type === 'explosion' &&
+        Math.hypot(cue.x - server.x, cue.y - server.y) <= blastCheckRadius)) {
+      this.observed = snapshot;
+      this.reset('Phase impact');
+      return true;
+    }
+
+    if (this.waterJump && this.waterTurn === snapshot.turn && this.waterSession === session &&
+        receivedAt < this.waterUntil && (leavingControl || this.resetReason === 'Fall')) {
+      this.observed = snapshot;
+      return true;
+    }
+
+    const basis = this.basis;
+    // Keep the handoff reason until render observes it, even if several snapshots arrive first.
+    if (!basis && this.resetReason?.startsWith('Phase ')) return true;
+    if (!basis || basis.session !== session || basis.snapshot.turn !== snapshot.turn ||
+        basis.snapshot.terrainRevision !== snapshot.terrainRevision || basis.snapshot.terrainHash !== snapshot.terrainHash) return false;
+    if (!this.phaseJump) {
+      if (!leavingControl || basis.snapshot.movementPrediction?.fighter.blastTime ||
+          this.lastJumpTick < Math.min(this.tick, this.movementThrough)) return false;
+      this.phaseJump = { snapshot, receivedAt, until: receivedAt + maxPhaseJumpMs, verifiedAt: basis.receivedAt };
+      this.candidates.length = 0;
+      if (this.commandCount) this.clearCommands();
+      this.input.direction = 0;
+      this.input.jump = undefined;
+      this.jumpInputSeq = undefined;
+      this.expires = 0;
+    } else {
+      this.phaseJump.snapshot = snapshot;
+      this.phaseJump.receivedAt = receivedAt;
+    }
+    this.observed = snapshot;
+    return true;
+  }
+
+  private verifyPhaseJump() {
+    const jump = this.phaseJump;
+    const basis = this.basis;
+    if (!jump || !basis || jump.checked === jump.snapshot) return;
+    const { snapshot } = jump;
+    const tick = this.baseLocalTick + (snapshot.tick - basis.snapshot.tick);
+    if (tick > this.tick) return;
+    const local = this.history[this.historyIndex(tick)];
+    const server = snapshot.fighters[this.slot];
+    // Compare the same physical tick rather than the newest rendered position.
+    // Near landing the two ground probes can settle a tick apart.
+    const differentGround = server.grounded !== local.grounded &&
+      (server.rising || local.rising || Math.abs(server.y - local.y) > characterConfig.snapDistance);
+    if (tick < this.baseLocalTick || local.tick !== tick || differentGround ||
+        Math.hypot(server.x - local.x, server.y - local.y) > predictionSmoothingConfig.snapDistance ||
+        (!server.grounded && !local.grounded && (server.flipProgress !== undefined) !== local.flipping)) {
+      this.reset('Phase trajectory');
+      return;
+    }
+    jump.checked = snapshot;
+    jump.verifiedAt = jump.receivedAt;
+    if (server.grounded && local.grounded && this.actor.onGround) this.reset('Phase landing');
   }
 
   sync(snapshot: BattleSnapshot, session: string, ack: number, inputAt: number, receivedAt: number,
@@ -349,6 +442,11 @@ export class MovementPrediction {
     this.basis = candidate;
     if (!previous) this.renderEpoch++;
     this.baseLocalTick = this.tick = anchor;
+    this.lastJumpTick = -Infinity;
+    const baseFrame = this.recordPose();
+    baseFrame.inputSeq = 0;
+    baseFrame.direction = 0;
+    baseFrame.jump = baseFrame.jumpInputSeq = undefined;
     this.movementThrough = anchor + (candidate.movementEndTick - snapshot.tick);
     this.input.direction = seed.heldDirection;
     this.input.jump = undefined;
@@ -438,7 +536,7 @@ export class MovementPrediction {
 
   accept(session: string, command: PendingMove) {
     const basis = this.basis;
-    if (!basis || session !== basis.session || command.turn !== basis.snapshot.turn ||
+    if (!basis || this.phaseJump || session !== basis.session || command.turn !== basis.snapshot.turn ||
         this.commandTick(command) > this.movementThrough) return;
 
     // The transport assigns sequences and reads the monotonic clock in send order.
@@ -491,9 +589,14 @@ export class MovementPrediction {
       }
       if (result === 'skip') this.candidates.splice(i, 1);
     }
+    this.verifyPhaseJump();
     const basis = this.basis;
     if (!basis || this.lastTime === undefined || now <= this.lastTime) return;
-    if (now - basis.receivedAt > maxAutonomousMs) {
+    if (this.phaseJump && now >= this.phaseJump.until) {
+      this.reset('Phase continuation limit');
+      return;
+    }
+    if (now - (this.phaseJump?.verifiedAt ?? basis.receivedAt) > maxAutonomousMs) {
       this.reset(this.recoveryReason ?? 'No usable snapshot');
       return;
     }
@@ -512,12 +615,13 @@ export class MovementPrediction {
       boundary = next;
       this.accumulator = now - boundary;
     }
+    this.verifyPhaseJump();
     if (this.basis && backlog > normalBacklogSteps && !this.recoveryReason) this.diagnostics?.recovered();
   }
 
   private step(boundary: number, baseAck: number, probe = false) {
     this.tick++;
-    const canMove = this.tick <= this.movementThrough;
+    const canMove = !this.phaseJump && this.tick <= this.movementThrough;
     if (canMove) this.applyCommands(boundary);
     else if (this.commandCount) this.clearCommands();
     this.consumed = false;
@@ -530,13 +634,13 @@ export class MovementPrediction {
         this.waterUntil = this.frameTime + waterConfirmationMs;
         this.waterTurn = this.basis?.snapshot.turn;
         this.waterSession = this.basis?.session;
+        this.waterJump = !!this.actor.activeJump;
       }
       this.reset('Fall');
       return;
     }
     const applied = this.consumed && canMove && this.tick <= this.expires;
-    const frame = this.history[this.historyIndex(this.tick)];
-    frame.tick = this.tick;
+    const frame = this.recordPose();
     frame.inputSeq = applied && this.inputSeq > baseAck ? this.inputSeq : 0;
     frame.direction = applied ? this.input.direction : 0;
     frame.jump = applied ? this.input.jump : undefined;
@@ -545,6 +649,18 @@ export class MovementPrediction {
       this.input.jump = undefined;
       this.jumpInputSeq = undefined;
     }
+  }
+
+  private recordPose() {
+    const frame = this.history[this.historyIndex(this.tick)];
+    frame.tick = this.tick;
+    frame.x = this.actor.position.x;
+    frame.y = this.actor.position.y;
+    frame.grounded = this.actor.onGround;
+    frame.rising = this.actor.rising;
+    frame.flipping = this.actor.activeJump === 'backflip';
+    if (this.actor.activeJump) this.lastJumpTick = this.tick;
+    return frame;
   }
 
   private clearCommands() {
@@ -557,6 +673,7 @@ export class MovementPrediction {
     if (this.basis || reason !== 'Terrain') this.resetReason = reason;
     if (reason !== 'Fall' && reason !== 'Terrain' && reason !== 'Terrain changed' && reason !== 'Stale snapshot') {
       this.waterUntil = 0;
+      this.waterJump = false;
     }
     this.smoothing.reset();
     if (this.basis) this.diagnostics?.fallback(reason);
@@ -573,6 +690,8 @@ export class MovementPrediction {
     this.jumpInputSeq = undefined;
     this.expires = 0;
     this.movementThrough = -Infinity;
+    this.lastJumpTick = -Infinity;
+    this.phaseJump = undefined;
   }
 
   dispose() {

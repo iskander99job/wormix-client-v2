@@ -247,8 +247,8 @@ export class BattleClient {
     if (!snapshot || snapshot.movementPredictionVersion !== movementPredictionVersion ||
         !session || snapshot.inputSessions?.[slot] !== session || ack === undefined || !this.inputHistory.continuous ||
         !this.terrainMatches || this.closed || !this.room.connection.isOpen || this.paused || document.hidden ||
-        snapshot.result || snapshot.activeSlot !== slot || !snapshot.canMove || !snapshot.fighters[slot]?.visible ||
-        (snapshot.phase !== 'PLAYER_CONTROL' && snapshot.phase !== 'RETREAT')) {
+        snapshot.result || snapshot.activeSlot !== slot || !snapshot.fighters[slot]?.visible ||
+        snapshot.fighters[slot].hp <= 0) {
       this.resetPrediction(snapshot?.result ? 'Battle ended' : this.closed || !this.room.connection.isOpen ? 'Connection' :
         this.paused ? 'Pause' : document.hidden ? 'Hidden' : !this.terrainMatches ? 'Terrain' :
         !this.inputHistory.continuous || !session ? 'Input history' :
@@ -259,6 +259,12 @@ export class BattleClient {
     const received = this.received.at(-1)!;
     if (received.at < this.predictionAfter || now - received.at > maxPredictionSnapshotAgeMs || now < this.retryPredictionAt) return;
     if (this.prediction) {
+      if (!snapshot.canMove || (snapshot.phase !== 'PLAYER_CONTROL' && snapshot.phase !== 'RETREAT')) {
+        if (snapshot.canMove || !this.prediction.continuePhaseJump(snapshot, session, received.at)) {
+          this.resetPrediction('Turn / phase');
+        }
+        return;
+      }
       const serverAt = this.predictionOffset === undefined ? received.at :
         Math.min(received.at, snapshot.tick * tickMs + this.predictionOffset);
       try {
@@ -267,7 +273,7 @@ export class BattleClient {
       } catch (error) {
         this.disablePrediction(error);
       }
-    } else if (!this.loadingPrediction && snapshot.movementPrediction) {
+    } else if (!this.loadingPrediction && snapshot.canMove && snapshot.movementPrediction) {
       this.loadingPrediction = true;
       void loadRapier().then((api) => {
         if (this.closed || !this.terrain) return;

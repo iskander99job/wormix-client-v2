@@ -299,7 +299,8 @@ export class RemoteBattle implements WeaponInputPort {
     const transitionAllowed = !reason || reason === 'Hidden' || reason === 'Fall' || temporaryInterruptions.has(reason);
     const canCarry = canPredict && sameContext && transitionAllowed && (!blast || awaitingWater) && fighter.view.visible &&
       Number.isFinite(server.x) && Number.isFinite(server.y);
-    let prediction = canPredict ? this.network.predictedPose : undefined;
+    const predicted = liveLocalFighter ? this.network.predictedPose : undefined;
+    let prediction = canPredict || predicted?.phaseJump ? predicted : undefined;
 
     const phaseEnded = (previous.phase === 'RETREAT' &&
       (latest.phase === 'PROJECTILE_FLIGHT' || latest.phase === 'PHYSICS_SETTLING')) ||
@@ -309,9 +310,12 @@ export class RemoteBattle implements WeaponInputPort {
     this.followingPhaseExit = liveLocalFighter && sameFighter && !latest.canMove &&
       (latest.phase === 'PROJECTILE_FLIGHT' || latest.phase === 'PHYSICS_SETTLING') &&
       (enteringPhaseExit || this.followingPhaseExit);
+    const holdingPhaseWater = this.followingPhaseExit && reason === 'Fall' && awaitingWater && recent &&
+      fighter.view.visible && this.network.canHoldVisualPosition(fighter.view.x, fighter.view.y);
     const exitSmoothing = this.phaseExitSmoothing;
-    if (!this.followingPhaseExit || exploded || !recent) exitSmoothing.reset();
-    else if (enteringPhaseExit && (transitionAllowed || reason === 'Turn / phase') && reason !== 'Fall' && !this.holdingWater &&
+    if (!this.followingPhaseExit || prediction || exploded || !recent) exitSmoothing.reset();
+    else if ((enteringPhaseExit || reason === 'Phase landing' && previous.epoch !== undefined) &&
+        (transitionAllowed || reason === 'Turn / phase' || reason === 'Phase landing') && reason !== 'Fall' && !this.holdingWater &&
         !blast && fighter.view.visible && Number.isFinite(server.x) && Number.isFinite(server.y) &&
         now - previous.at <= visualHoldMs) {
       exitSmoothing.compensate(now, fighter.view.x - server.x, fighter.view.y - server.y);
@@ -333,12 +337,15 @@ export class RemoteBattle implements WeaponInputPort {
       this.localAuthority = undefined;
       fighter.renderPrediction(prediction, server.canAim, delta);
     } else if (this.followingPhaseExit) {
-      exitSmoothing.advance(now);
-      if (exitSmoothing.active && !this.network.canOffsetVisualPosition(server.x, server.y, exitSmoothing.x, exitSmoothing.y)) {
-        exitSmoothing.reset();
+      this.holdingWater = holdingPhaseWater;
+      if (!holdingPhaseWater) {
+        exitSmoothing.advance(now);
+        if (exitSmoothing.active && !this.network.canOffsetVisualPosition(server.x, server.y, exitSmoothing.x, exitSmoothing.y)) {
+          exitSmoothing.reset();
+        }
+        this.localAuthority = latest;
+        fighter.renderAt(server, server.x + exitSmoothing.x, server.y + exitSmoothing.y, delta);
       }
-      this.localAuthority = latest;
-      fighter.renderAt(server, server.x + exitSmoothing.x, server.y + exitSmoothing.y, delta);
     } else {
       if (canCarry && previous.epoch !== undefined) {
         this.holdingWater = awaitingWater;
