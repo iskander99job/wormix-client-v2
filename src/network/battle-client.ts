@@ -155,6 +155,10 @@ export class BattleClient {
     return this.prediction?.canHoldVisualPosition(x, y) === true;
   }
 
+  canOffsetVisualPosition(x: number, y: number, dx: number, dy: number) {
+    return this.terrainMatches && this.prediction?.canOffsetVisualPosition(x, y, dx, dy) === true;
+  }
+
   bridgePrediction(now: number, x: number, y: number) {
     this.prediction?.bridgeRenderPosition(now, x, y);
   }

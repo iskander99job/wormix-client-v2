@@ -26,6 +26,8 @@ const maxSeedAgeMs = 250;
 const maxAutonomousMs = 400;
 const waterConfirmationMs = 350;
 const stepMs = timestep * 1000;
+// TurnManager.countDown treats a remainder up to this value as zero.
+const phaseRemainderEpsilon = 1e-9;
 const idle: CharacterCommand = { direction: 0 };
 
 interface PredictedTick {
@@ -63,6 +65,7 @@ interface AuthoritativeMovement {
   receivedAt: number;
   acknowledgedMove?: PendingMove;
   processedTick?: number;
+  movementEndTick: number;
 }
 
 export class MovementPrediction {
@@ -86,7 +89,7 @@ export class MovementPrediction {
   private readonly input: CharacterCommand = { direction: 0 };
   private readonly readInput = () => {
     this.consumed = true;
-    return this.tick <= this.expires ? this.input : idle;
+    return this.tick <= this.movementThrough && this.tick <= this.expires ? this.input : idle;
   };
 
   private basis?: AuthoritativeMovement;
@@ -102,6 +105,7 @@ export class MovementPrediction {
   private inputSeq = 0;
   private jumpInputSeq?: number;
   private expires = 0;
+  private movementThrough = -Infinity;
   private consumed = false;
   private fell = false;
   private hitWater = false;
@@ -187,15 +191,20 @@ export class MovementPrediction {
     this.updateVisualPosition();
   }
 
+  canOffsetVisualPosition(x: number, y: number, dx: number, dy: number) {
+    if (this.terrainError || this.queriesDirty) return false;
+    this.visualOrigin.x = x / unitsPerMeter;
+    this.visualOrigin.y = y / unitsPerMeter;
+    this.visualSweep.x = dx / unitsPerMeter;
+    this.visualSweep.y = dy / unitsPerMeter;
+    return !this.world.castShape(this.visualOrigin, 0, this.visualSweep, this.visualCapsule, 0, 1, true,
+      this.visualQueryFlags);
+  }
+
   private updateVisualPosition() {
     if (!this.smoothing.active) return false;
     const { x, y } = this.actor.position;
-    this.visualOrigin.x = x / unitsPerMeter;
-    this.visualOrigin.y = y / unitsPerMeter;
-    this.visualSweep.x = this.smoothing.x / unitsPerMeter;
-    this.visualSweep.y = this.smoothing.y / unitsPerMeter;
-    if (this.world.castShape(this.visualOrigin, 0, this.visualSweep, this.visualCapsule, 0, 1, true,
-      this.visualQueryFlags)) {
+    if (!this.canOffsetVisualPosition(x, y, this.smoothing.x, this.smoothing.y)) {
       this.smoothing.reset();
       return false;
     }
@@ -231,8 +240,18 @@ export class MovementPrediction {
           context.snapshot.terrainHash !== snapshot.terrainHash ? 'Terrain' : 'Turn / phase');
       this.blocked = undefined;
     }
+    // The server spends the timer after physics, so the step that reaches zero still takes input.
+    const movementSteps = Math.max(0, Math.ceil((snapshot.remaining - phaseRemainderEpsilon) / timestep));
+    const movementEndTick = snapshot.tick + movementSteps;
+    if (!Number.isFinite(snapshot.remaining) || snapshot.remaining < 0 || !Number.isSafeInteger(movementEndTick)) {
+      this.reset('Invalid snapshot');
+      return;
+    }
+    if (this.basis) this.movementThrough = this.baseLocalTick + (movementEndTick - this.basis.snapshot.tick);
+
     // A newer ACK can remove commands still needed to replay an older queued seed.
-    while (this.candidates.length && this.candidates[0].ack < ack) this.candidates.shift();
+    while (this.candidates.length &&
+      (this.candidates[0].ack < ack || this.candidates[0].snapshot.phase !== snapshot.phase)) this.candidates.shift();
     if (!snapshot.movementPrediction || snapshot === this.blocked) return;
     if (!validSeed(snapshot.movementPrediction) || !Number.isSafeInteger(snapshot.tick) || snapshot.tick < 0 ||
         !Number.isSafeInteger(ack) || ack < 0 || !Number.isFinite(inputAt)) {
@@ -240,7 +259,7 @@ export class MovementPrediction {
       return;
     }
     if (this.candidates.length === candidateLimit) this.candidates.shift();
-    this.candidates.push({ snapshot, session, ack, inputAt, receivedAt, acknowledgedMove, processedTick });
+    this.candidates.push({ snapshot, session, ack, inputAt, receivedAt, acknowledgedMove, processedTick, movementEndTick });
   }
 
   noteSnapshotGap() {
@@ -330,6 +349,7 @@ export class MovementPrediction {
     this.basis = candidate;
     if (!previous) this.renderEpoch++;
     this.baseLocalTick = this.tick = anchor;
+    this.movementThrough = anchor + (candidate.movementEndTick - snapshot.tick);
     this.input.direction = seed.heldDirection;
     this.input.jump = undefined;
     this.inputSeq = candidate.ack;
@@ -339,6 +359,7 @@ export class MovementPrediction {
     for (const command of pending) {
       if (!this.matchesCommand(candidate, command, characterId)) continue;
       const tick = this.commandTick(command);
+      if (tick > this.movementThrough) continue;
       if (tick <= anchor) {
         // This direction is already held in the seed. An older heartbeat can
         // supply its remaining lifetime without adding held movement ticks.
@@ -417,7 +438,8 @@ export class MovementPrediction {
 
   accept(session: string, command: PendingMove) {
     const basis = this.basis;
-    if (!basis || session !== basis.session || command.turn !== basis.snapshot.turn) return;
+    if (!basis || session !== basis.session || command.turn !== basis.snapshot.turn ||
+        this.commandTick(command) > this.movementThrough) return;
 
     // The transport assigns sequences and reads the monotonic clock in send order.
     const tail = this.commands[(this.commandHead + this.commandCount - 1 + queueLimit) % queueLimit];
@@ -444,8 +466,8 @@ export class MovementPrediction {
         this.input.jump = command.jump;
         this.jumpInputSeq = command.inputSeq;
       }
-      // this.tick is still the previous tick, as on the server between steps.
-      this.expires = this.tick + movementInputLifetimeTicks;
+      // This command first applies on the current tick, after arriving between steps.
+      this.expires = this.tick - 1 + movementInputLifetimeTicks;
     }
   }
 
@@ -494,8 +516,10 @@ export class MovementPrediction {
   }
 
   private step(boundary: number, baseAck: number, probe = false) {
-    this.applyCommands(boundary);
     this.tick++;
+    const canMove = this.tick <= this.movementThrough;
+    if (canMove) this.applyCommands(boundary);
+    else if (this.commandCount) this.clearCommands();
     this.consumed = false;
     this.actor.beforeStep(timestep, this.readInput);
     this.world.step();
@@ -510,7 +534,7 @@ export class MovementPrediction {
       this.reset('Fall');
       return;
     }
-    const applied = this.consumed && this.tick <= this.expires;
+    const applied = this.consumed && canMove && this.tick <= this.expires;
     const frame = this.history[this.historyIndex(this.tick)];
     frame.tick = this.tick;
     frame.inputSeq = applied && this.inputSeq > baseAck ? this.inputSeq : 0;
@@ -548,6 +572,7 @@ export class MovementPrediction {
     this.input.jump = undefined;
     this.jumpInputSeq = undefined;
     this.expires = 0;
+    this.movementThrough = -Infinity;
   }
 
   dispose() {

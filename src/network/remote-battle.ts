@@ -17,6 +17,7 @@ import { OnlineNotice } from '../ui/notifications/online-notice';
 import type { BattleClient } from './battle-client';
 import { movementPredictionVersion, snapshotIntervalMs } from './protocol';
 import type { BattleSnapshot, FighterPose } from './protocol';
+import { PredictionSmoothing } from './prediction-smoothing';
 
 const inputHeartbeatMs = 50;
 const visualHoldMs = 150;
@@ -55,6 +56,10 @@ class RemoteFighter {
     this.place(position.x, position.y, pose, true, canAim, pose.flipProgress, delta);
   }
 
+  renderAt(pose: FighterPose, x: number, y: number, delta: number) {
+    this.place(x, y, pose, pose.visible, pose.canAim, pose.flipProgress, delta);
+  }
+
   private place(x: number, y: number, pose: ReturnType<CharacterController['movementPose']>,
     visible: boolean, canAim: boolean, flipProgress: number | undefined, delta: number) {
     const walkDistance = this.view.visible && pose.walking ? Math.abs(x - this.view.x) : 0;
@@ -90,6 +95,8 @@ export class RemoteBattle implements WeaponInputPort {
   };
   private holdUntil = 0;
   private holdingWater = false;
+  private followingPhaseExit = false;
+  private readonly phaseExitSmoothing = new PredictionSmoothing();
   private localAuthority?: BattleSnapshot;
   private localResumeSequence?: number;
   private clearMovement?: () => void;
@@ -224,6 +231,8 @@ export class RemoteBattle implements WeaponInputPort {
       this.localRender.epoch = undefined;
     }
     this.holdingWater = false;
+    this.followingPhaseExit = false;
+    this.phaseExitSmoothing.reset();
     this.localAuthority = undefined;
     this.localResumeSequence = this.network.latest?.sequence ?? 0;
     this.clearMovementSync();
@@ -268,17 +277,19 @@ export class RemoteBattle implements WeaponInputPort {
   }
 
   private renderLocalFighter(now: number, delta: number, latest: BattleSnapshot,
-    from: BattleSnapshot, to: BattleSnapshot, alpha: number) {
+    from: BattleSnapshot, to: BattleSnapshot, alpha: number, exploded: boolean) {
     const slot = this.network.info.slot;
     const fighter = this.fighters[slot];
     const server = latest.fighters[slot];
     const previous = this.localRender;
     const session = latest.inputSessions?.[slot] ?? undefined;
     const supported = latest.movementPredictionVersion === movementPredictionVersion;
-    const sameContext = previous.turn === latest.turn && previous.activeSlot === latest.activeSlot &&
-      previous.session === session && previous.phase === latest.phase;
-    const canPredict = supported && this.network.connected && !this.network.paused && !latest.result &&
-      server.visible && server.hp > 0 && latest.activeSlot === slot && latest.canMove &&
+    const sameFighter = previous.turn === latest.turn && previous.activeSlot === latest.activeSlot &&
+      previous.session === session;
+    const sameContext = sameFighter && previous.phase === latest.phase;
+    const liveLocalFighter = supported && this.network.connected && !this.network.paused && !latest.result &&
+      server.visible && server.hp > 0 && latest.activeSlot === slot;
+    const canPredict = liveLocalFighter && latest.canMove &&
       (latest.phase === 'PLAYER_CONTROL' || latest.phase === 'RETREAT');
     const recent = now - this.network.latestSnapshotAt <= recentSnapshotMs;
     const blast = !!latest.movementPrediction?.fighter.blastTime;
@@ -289,6 +300,22 @@ export class RemoteBattle implements WeaponInputPort {
     const canCarry = canPredict && sameContext && transitionAllowed && (!blast || awaitingWater) && fighter.view.visible &&
       Number.isFinite(server.x) && Number.isFinite(server.y);
     let prediction = canPredict ? this.network.predictedPose : undefined;
+
+    const phaseEnded = (previous.phase === 'RETREAT' &&
+      (latest.phase === 'PROJECTILE_FLIGHT' || latest.phase === 'PHYSICS_SETTLING')) ||
+      (previous.phase === 'PLAYER_CONTROL' && latest.phase === 'PHYSICS_SETTLING');
+    const enteringPhaseExit = phaseEnded &&
+      (previous.epoch !== undefined || this.holdUntil > now || this.localAuthority?.canMove);
+    this.followingPhaseExit = liveLocalFighter && sameFighter && !latest.canMove &&
+      (latest.phase === 'PROJECTILE_FLIGHT' || latest.phase === 'PHYSICS_SETTLING') &&
+      (enteringPhaseExit || this.followingPhaseExit);
+    const exitSmoothing = this.phaseExitSmoothing;
+    if (!this.followingPhaseExit || exploded || !recent) exitSmoothing.reset();
+    else if (enteringPhaseExit && (transitionAllowed || reason === 'Turn / phase') && reason !== 'Fall' && !this.holdingWater &&
+        !blast && fighter.view.visible && Number.isFinite(server.x) && Number.isFinite(server.y) &&
+        now - previous.at <= visualHoldMs) {
+      exitSmoothing.compensate(now, fighter.view.x - server.x, fighter.view.y - server.y);
+    }
 
     if (!canCarry) {
       this.holdUntil = 0;
@@ -305,6 +332,13 @@ export class RemoteBattle implements WeaponInputPort {
       this.holdingWater = false;
       this.localAuthority = undefined;
       fighter.renderPrediction(prediction, server.canAim, delta);
+    } else if (this.followingPhaseExit) {
+      exitSmoothing.advance(now);
+      if (exitSmoothing.active && !this.network.canOffsetVisualPosition(server.x, server.y, exitSmoothing.x, exitSmoothing.y)) {
+        exitSmoothing.reset();
+      }
+      this.localAuthority = latest;
+      fighter.renderAt(server, server.x + exitSmoothing.x, server.y + exitSmoothing.y, delta);
     } else {
       if (canCarry && previous.epoch !== undefined) {
         this.holdingWater = awaitingWater;
@@ -336,7 +370,7 @@ export class RemoteBattle implements WeaponInputPort {
     previous.session = session;
     previous.epoch = prediction?.epoch;
     previous.at = now;
-    return !!prediction || this.holdUntil > now || (canPredict && this.localAuthority !== undefined);
+    return !!prediction || this.followingPhaseExit || this.holdUntil > now || (canPredict && this.localAuthority !== undefined);
   }
 
   renderScene(now: number, delta: number) {
@@ -346,8 +380,10 @@ export class RemoteBattle implements WeaponInputPort {
     const { from, to, alpha } = interpolation;
     const shown = alpha < 1 ? from : to;
     const actor = this.fighters[shown.activeSlot];
+    let exploded = false;
     for (const cue of this.network.drainCues()) {
       if (cue.type === 'rocket-trail') continue;
+      if (cue.type === 'explosion') exploded = true;
       if (cue.type === 'rocket-shot') this.fighters[latest.activeSlot]?.renderer.playRecoil(weapons.bazooka.held);
       this.emit(cue);
     }
@@ -355,7 +391,7 @@ export class RemoteBattle implements WeaponInputPort {
     const angle = shown.activeSlot === this.network.info.slot && shown.turn === latest.turn ? this.angle : shown.angle;
     this.weaponView.mount(actor, equipped, angle);
     const localSlot = this.network.info.slot;
-    const localFocus = this.renderLocalFighter(now, delta, latest, from, to, alpha);
+    const localFocus = this.renderLocalFighter(now, delta, latest, from, to, alpha, exploded);
     this.fighters.forEach((fighter, slot) => {
       if (slot !== localSlot) fighter.render(from.fighters[slot], to.fighters[slot], alpha, delta);
     });
